@@ -6,6 +6,34 @@ Newest first.
 
 ## Unreleased
 
+### Fixed
+- **`ALTER TABLE ... NO INHERIT` now removes the departing child's foreign-key
+  clones.** A child joining a spanning tree acquires the referenced-side clone of
+  every foreign key targeting a spanning ancestor; nothing removed them when it
+  left. The child then could not be dropped — `DROP TABLE` reported the clone's
+  *parent* constraint as dependent (a clone is an internal dependency of its
+  parent, so the dependency walker names the owner), and `CASCADE` therefore
+  dropped that parent along with every one of its clones on other tables,
+  silently removing referential integrity from tables unrelated to the one being
+  dropped. Every new child was effectively a one-way door, which inverts the
+  usual expectation that an additive migration is reversible.
+
+  A child now leaves the way a declarative partition detaches: the clones are
+  un-parented, their internal dependencies dropped, and the constraints deleted —
+  mirroring `DetachPartitionFinalize`. A *standalone* foreign key aimed at the
+  child is the user's own and is left alone; re-`INHERIT` restores the clones.
+
+  Note the `DROP`/`CASCADE` behaviour around this is stock PostgreSQL, reproducible
+  with declarative partitioning and no `GLOBAL` index; only the missing
+  counterpart was the fork's.
+
+  This deliberately does **not** reuse stock's `GetParentedForeignKeyRefs()`,
+  which early-returns for a relation with no indexes of its own — sound for
+  declarative partitioning, where the parent's index is cloned to every partition,
+  and false for a spanning tree, where the index lives on the root and a leaf
+  commonly has no local index at all. Reusing it would have found nothing and left
+  the clones in place.
+
 ### Added
 - **`heapallindexed` verification now works on a spanning (`GLOBAL`) index.**
   `bt_index_check(idx, heapallindexed => true)` and `bt_index_parent_check` were

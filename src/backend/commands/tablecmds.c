@@ -600,6 +600,7 @@ static void CloneForeignKeyConstraints(List **wqueue, Relation parentRel,
 									   Relation partitionRel);
 static void CloneFkReferenced(Relation parentRel, Relation partitionRel);
 static void progresql_clone_referenced_fks_to_child(Relation childRel);
+static void progresql_remove_referenced_fks_from_child(Relation childRel);
 static void CloneFkReferencing(List **wqueue, Relation parentRel,
 							   Relation partRel);
 static void createForeignKeyCheckTriggers(Oid myRelOid, Oid refRelOid,
@@ -11613,6 +11614,82 @@ progresql_clone_referenced_fks_to_child(Relation childRel)
 }
 
 /*
+ * progresql_remove_referenced_fks_from_child
+ *
+ * The counterpart of progresql_clone_referenced_fks_to_child: undo, on the way
+ * out, what joining a spanning tree did on the way in.
+ *
+ * A child that joins acquires the referenced-side clone of every foreign key
+ * targeting a spanning ancestor.  Nothing removed them when it left, so
+ * ALTER TABLE ... NO INHERIT left the departing child still referenced by every
+ * such clone.  The child then could not be dropped: DROP TABLE reported the
+ * clone's PARENT constraint as dependent (a clone is an internal dependency of
+ * its parent, so the dependency walker names the owner), and CASCADE therefore
+ * dropped that parent along with every one of its clones on other tables --
+ * silently removing referential integrity from tables unrelated to the one being
+ * dropped.  A child could not leave the way a declarative partition can DETACH.
+ *
+ * This mirrors what DetachPartitionFinalize does for a partition: un-parent each
+ * clone, drop the internal dependency that makes it undroppable on its own, then
+ * delete it.
+ *
+ * NB: it deliberately does NOT use GetParentedForeignKeyRefs().  That helper
+ * early-returns NIL for a relation with no indexes of its own -- a sound
+ * assumption for declarative partitioning, where the parent's index is cloned to
+ * every partition, and false for a spanning tree, where the index lives on the
+ * ROOT and a leaf commonly has no local index at all.  Reusing it here would
+ * have found nothing and silently left the clones in place.
+ */
+static void
+progresql_remove_referenced_fks_from_child(Relation childRel)
+{
+	Relation	pg_constraint;
+	SysScanDesc scan;
+	ScanKeyData key[2];
+	HeapTuple	tuple;
+	List	   *clones = NIL;
+	ListCell   *cell;
+
+	ScanKeyInit(&key[0], Anum_pg_constraint_confrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(RelationGetRelid(childRel)));
+	ScanKeyInit(&key[1], Anum_pg_constraint_contype, BTEqualStrategyNumber,
+				F_CHAREQ, CharGetDatum(CONSTRAINT_FOREIGN));
+
+	pg_constraint = table_open(ConstraintRelationId, AccessShareLock);
+	/* seqscan, as GetParentedForeignKeyRefs also notes: no usable index here */
+	scan = systable_beginscan(pg_constraint, InvalidOid, true, NULL, 2, key);
+	while ((tuple = systable_getnext(scan)) != NULL)
+	{
+		Form_pg_constraint conform = (Form_pg_constraint) GETSTRUCT(tuple);
+
+		/* only clones -- a standalone FK aimed at this child is the user's own */
+		if (!OidIsValid(conform->conparentid))
+			continue;
+
+		clones = lappend_oid(clones, conform->oid);
+	}
+	systable_endscan(scan);
+	table_close(pg_constraint, AccessShareLock);
+
+	foreach(cell, clones)
+	{
+		Oid				constrOid = lfirst_oid(cell);
+		ObjectAddress	constraint;
+
+		ConstraintSetParentConstraint(constrOid, InvalidOid, InvalidOid);
+		deleteDependencyRecordsForClass(ConstraintRelationId, constrOid,
+										ConstraintRelationId,
+										DEPENDENCY_INTERNAL);
+		CommandCounterIncrement();
+
+		ObjectAddressSet(constraint, ConstraintRelationId, constrOid);
+		performDeletion(&constraint, DROP_RESTRICT, 0);
+	}
+
+	list_free(clones);
+}
+
+/*
  * CloneFkReferencing
  *		Subroutine for CloneForeignKeyConstraints
  *
@@ -18219,7 +18296,17 @@ RemoveInheritance(Relation child_rel, Relation parent_rel, bool expect_detached)
 	 * retirement path, so skip it here to avoid double retirement.
 	 */
 	if (!is_partitioning)
+	{
 		progresql_clean_spanning_indexes_for_partition(child_rel, true);
+
+		/*
+		 * And drop the referenced-side FK clones the child acquired when it
+		 * joined -- otherwise it leaves the tree still referenced by them and
+		 * cannot afterwards be dropped without CASCADE taking their parent
+		 * constraints, and every sibling clone, with it.
+		 */
+		progresql_remove_referenced_fks_from_child(child_rel);
+	}
 
 	found = DeleteInheritsTuple(RelationGetRelid(child_rel),
 								RelationGetRelid(parent_rel),

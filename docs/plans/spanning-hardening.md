@@ -111,7 +111,7 @@ Found by auditing for the pattern in 2.1 rather than by any report:
 That is the argument for auditing over waiting: the parallel-build one has no
 symptom a human would ever report, so its expected discovery time was unbounded.
 
-### 3.4 `NO INHERIT` does not undo what `INHERIT` did — **open**
+### 3.4 `NO INHERIT` does not undo what `INHERIT` did — **FIXED in 0.2.9**
 
 A child joining a spanning tree acquires the referenced-side FK clones of every
 key targeting a spanning ancestor (`progresql_clone_referenced_fks_to_child`).
@@ -179,7 +179,7 @@ individual bugs:
 2. **An invariant assertion suite** rather than symptom detection, per section 1 —
    entries vs recursive rows, clone counts across `INHERIT`/`NO INHERIT`, entry
    count stable across rebuild. These are the checks that found everything here.
-3. **The `NO INHERIT` counterpart** (3.4).
+3. ~~**The `NO INHERIT` counterpart** (3.4).~~ **Done in 0.2.9.**
 4. **Operator-facing documentation** of 3.5 and 3.6, where someone reading a
    dashboard will meet it.
 

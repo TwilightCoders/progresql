@@ -98,3 +98,60 @@ SELECT pg_get_constraintdef(oid) AS base_fk_def
 
 DROP SCHEMA fkx CASCADE;
 DROP SCHEMA fky CASCADE;
+
+--
+-- NO INHERIT removes the clones that INHERIT added
+--
+-- A child joining a spanning tree acquires the referenced-side clone of every FK
+-- targeting a spanning ancestor.  Nothing used to remove them when it left, so
+-- NO INHERIT left the departing child still referenced: DROP TABLE then reported
+-- the clone's PARENT constraint as dependent (a clone is an internal dependency
+-- of its parent, so the walker names the owner), and CASCADE dropped that parent
+-- along with every sibling clone -- stripping referential integrity from tables
+-- unrelated to the one being dropped.  Every new child was a one-way door.
+CREATE SCHEMA fkni;
+SET search_path = fkni;
+
+CREATE TABLE root (id int NOT NULL, v text, PRIMARY KEY (id) GLOBAL);
+CREATE TABLE leaf_a (a text) INHERITS (root);
+CREATE TABLE ref1 (id int PRIMARY KEY, tid int REFERENCES root(id));
+CREATE TABLE ref2 (id int PRIMARY KEY, tid int REFERENCES root(id));
+
+SELECT count(*) AS fks_before FROM pg_constraint
+ WHERE contype = 'f' AND connamespace = 'fkni'::regnamespace;
+
+-- joining adds one clone per referencing table
+CREATE TABLE leaf_b (b text) INHERITS (root);
+SELECT count(*) AS clones_for_leaf_b FROM pg_constraint
+ WHERE contype = 'f' AND confrelid = 'leaf_b'::regclass AND conparentid <> 0;
+
+-- leaving removes exactly those
+ALTER TABLE leaf_b NO INHERIT root;
+SELECT count(*) AS clones_after_no_inherit FROM pg_constraint
+ WHERE contype = 'f' AND confrelid = 'leaf_b'::regclass AND conparentid <> 0;
+
+-- so the child drops without CASCADE, and the other tables keep their keys
+DROP TABLE leaf_b;
+SELECT conrelid::regclass::text AS on_table, count(*)
+  FROM pg_constraint WHERE contype = 'f' AND connamespace = 'fkni'::regnamespace
+ GROUP BY 1 ORDER BY 1;
+INSERT INTO ref1 (id, tid) VALUES (1, 9999);   -- must still fail
+
+-- a STANDALONE FK aimed at the child is the user's own and must survive
+CREATE TABLE leaf_c (c text) INHERITS (root);
+CREATE UNIQUE INDEX leaf_c_own ON leaf_c (id);
+CREATE TABLE ref_direct (id int PRIMARY KEY, cid int REFERENCES leaf_c(id));
+ALTER TABLE leaf_c NO INHERIT root;
+SELECT conname, conparentid <> 0 AS is_clone FROM pg_constraint
+ WHERE contype = 'f' AND confrelid = 'leaf_c'::regclass ORDER BY 1;
+
+-- rejoining restores the clones, and uniqueness re-enforces across the tree
+INSERT INTO leaf_c (id, v, c) VALUES (42, 'x', 'y');
+ALTER TABLE leaf_c INHERIT root;
+SELECT count(*) AS clones_after_reinherit FROM pg_constraint
+ WHERE contype = 'f' AND confrelid = 'leaf_c'::regclass AND conparentid <> 0;
+SELECT count(*) AS rows_survived FROM leaf_c;
+INSERT INTO leaf_a (id, v, a) VALUES (42, 'dup', 'z');   -- must fail
+
+RESET search_path;
+DROP SCHEMA fkni CASCADE;
