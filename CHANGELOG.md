@@ -4,6 +4,37 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
+## Unreleased
+
+### Added
+- **`heapallindexed` verification now works on a spanning (`GLOBAL`) index.**
+  `bt_index_check(idx, heapallindexed => true)` and `bt_index_parent_check` were
+  refused outright: a spanning index's table is the root, which for a declarative
+  parent has no storage at all, so the fingerprint pass would have dereferenced a
+  NULL table AM. The refusal was correct but its consequence was that the **only**
+  check available on this index class was structural — and an empty spanning index
+  is structurally valid, so `bt_index_check` certified a hollow index as clean. On
+  a production node that let a genuine coverage deficit (333,602 of 1,595,088 rows
+  unindexed, cross-child uniqueness silently unenforced for them) go unnoticed for
+  weeks, while the nightly integrity check reported healthy throughout.
+
+  The fingerprint pass now walks the tree's **leaves** rather than the root — the
+  same traversal `spanning_backfill_leaf` uses to populate the index, probing the
+  Bloom filter instead of inserting. Per leaf it resolves the index-local partseq,
+  remaps the index's root-relative key attnums and (for a partial index) its
+  predicate onto that leaf by column name, and stamps the partseq into the key it
+  probes, since no heap column holds that value. An inheritance root has storage
+  of its own and is part of the leaf set rather than skipped; non-storage members
+  (a declarative root, sub-partitioned mid-level nodes) are skipped. A missing
+  tuple is reported against the **leaf** that holds it, not the root — a TID is
+  meaningless without knowing which of a tree's tables it addresses.
+
+  Verified in both directions: it passes on healthy spanning indexes over
+  declarative roots, inheritance roots with their own rows, three-level trees,
+  reordered-column children, partial predicates and `INCLUDE` columns — and it
+  **catches** an index hollowed by the pre-0.2.7 `REINDEX` defect, where the
+  structural check still reports clean. Covered by `contrib/amcheck`'s own suite.
+
 ## 2026-09-10 (v18.3-0.2.8)
 
 ### Fixed

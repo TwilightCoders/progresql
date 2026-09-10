@@ -1,8 +1,9 @@
 # amcheck cannot see a spanning index's missing entries
 
-**Status: analysed, not implemented. This is the fork's most consequential
-remaining hole, because it makes a *verification* tool report success on a
-broken index.**
+**Status: IMPLEMENTED (0.2.9). `bt_index_check(idx, heapallindexed => true)` and
+`bt_index_parent_check` now work on a spanning index — they walk the tree's leaves
+instead of the storage-less root. The history below is kept because the reasoning
+still explains why the check matters and what it cost.**
 
 ## The failure this comes from
 

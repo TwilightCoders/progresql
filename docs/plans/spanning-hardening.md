@@ -65,7 +65,7 @@ Cost is recorded deliberately. "REINDEX rebuilds spanning indexes empty" is a bu
 report; what follows is what makes it possible to prioritise correctly — including
 by whoever reads this once the context is gone.
 
-### 3.1 `amcheck` cannot verify a spanning index at all — **open, ranked first**
+### 3.1 `amcheck` cannot verify a spanning index at all — **FIXED in 0.2.9**
 
 `bt_index_check(idx, heapallindexed => true)` refuses: a spanning index's table is
 the storage-less root (`rd_tableam == NULL`), so the fingerprint scan would
@@ -171,9 +171,11 @@ it; the corrected recipe is documented alongside the detector in
 In priority order, on the argument that absence-of-verification outranks
 individual bugs:
 
-1. **Make `heapallindexed` work for spanning indexes** (3.1). The traversal is
-   already solved by `spanning_backfill_leaf` for a different purpose. This
-   retires 3.6 as a hazard and gives 3.7 a supported answer.
+1. ~~**Make `heapallindexed` work for spanning indexes** (3.1).~~ **Done in
+   0.2.9** — the traversal was indeed already solved by `spanning_backfill_leaf`;
+   the fingerprint pass now walks the same leaf set and probes instead of
+   inserting. This retires 3.6 as a hazard (a structural check is no longer the
+   only check available) and gives 3.7 a supported answer.
 2. **An invariant assertion suite** rather than symptom detection, per section 1 —
    entries vs recursive rows, clone counts across `INHERIT`/`NO INHERIT`, entry
    count stable across rebuild. These are the checks that found everything here.

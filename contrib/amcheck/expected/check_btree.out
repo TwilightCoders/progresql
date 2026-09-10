@@ -262,30 +262,73 @@ SELECT bt_index_check('varlena_bug_idx', true);
  
 (1 row)
 
--- ProgreSQL: heapallindexed verification of a spanning (GLOBAL) index must be
--- rejected cleanly, not crash.  The index's table is the storage-less
--- partitioned root, so the heap-scan fingerprint pass cannot run on it; the
--- structural check (heapallindexed => false) is still supported.
+-- ProgreSQL: heapallindexed verification of a spanning (GLOBAL) index.
+--
+-- A spanning index's table is the root, which for a declarative parent has no
+-- storage at all -- so the fingerprint pass cannot scan it and instead walks the
+-- tree's LEAVES, stamping each leaf's partseq into the key it probes.  This used
+-- to be refused outright, which meant the only check available on this index
+-- class was structural; an EMPTY spanning index is structurally valid, so
+-- bt_index_check certified a hollow index as clean and a real coverage deficit
+-- went unnoticed for weeks on a production node.
+--
+-- These cases assert the fingerprint pass agrees with a healthy index. That is
+-- the load-bearing direction: if the partseq stamp or the per-leaf attnum remap
+-- were wrong, EVERY tuple would fail to match and these would error.
 CREATE TABLE amspan (id bigint NOT NULL, ts timestamptz NOT NULL,
     PRIMARY KEY (id) GLOBAL) PARTITION BY RANGE (ts);
 CREATE TABLE amspan_2024 PARTITION OF amspan FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
 CREATE TABLE amspan_2025 PARTITION OF amspan FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
-INSERT INTO amspan VALUES (1, '2024-06-01'), (2, '2025-06-01');
-SELECT bt_index_check('amspan_pkey', heapallindexed => false);  -- supported
+INSERT INTO amspan SELECT g, '2024-06-01'::timestamptz FROM generate_series(1, 200) g;
+INSERT INTO amspan SELECT 1000 + g, '2025-06-01'::timestamptz FROM generate_series(1, 200) g;
+SELECT bt_index_check('amspan_pkey', heapallindexed => false);       -- structural
  bt_index_check 
 ----------------
  
 (1 row)
 
-SELECT bt_index_check('amspan_pkey', heapallindexed => true);   -- rejected, not a crash
-ERROR:  cannot verify heap presence for spanning (GLOBAL) index "amspan_pkey"
-DETAIL:  Its table is the storage-less partitioned root, so heapallindexed verification cannot scan it.
-HINT:  Run the check with heapallindexed => false to verify index structure.
-SELECT bt_index_parent_check('amspan_pkey', heapallindexed => true); -- rejected too
-ERROR:  cannot verify heap presence for spanning (GLOBAL) index "amspan_pkey"
-DETAIL:  Its table is the storage-less partitioned root, so heapallindexed verification cannot scan it.
-HINT:  Run the check with heapallindexed => false to verify index structure.
+SELECT bt_index_check('amspan_pkey', heapallindexed => true);        -- now supported
+ bt_index_check 
+----------------
+ 
+(1 row)
+
+SELECT bt_index_parent_check('amspan_pkey', heapallindexed => true); -- and here
+ bt_index_parent_check 
+-----------------------
+ 
+(1 row)
+
 DROP TABLE amspan;
+-- An INHERITANCE root has storage of ITS OWN, so it is part of the leaf set
+-- rather than something skipped -- and a child may order its columns
+-- differently from the root, which is why the key attnums are remapped per leaf.
+-- A partial predicate is remapped the same way, so rows the index legitimately
+-- does not cover are skipped rather than reported missing.
+CREATE TABLE amspani (id bigint NOT NULL, dead timestamptz, extra text);
+CREATE TABLE amspani_a (body text) INHERITS (amspani);
+CREATE TABLE amspani_b (pad int, extra text, dead timestamptz, id bigint NOT NULL);
+ALTER TABLE amspani_b INHERIT amspani;
+CREATE UNIQUE INDEX amspani_g ON amspani (id) INCLUDE (extra) WHERE dead IS NULL GLOBAL;
+INSERT INTO amspani (id, dead, extra)             SELECT g, NULL, 'e' FROM generate_series(1, 150) g;
+INSERT INTO amspani_a (id, dead, extra, body)     SELECT 1000 + g, NULL, 'e', 'b' FROM generate_series(1, 150) g;
+INSERT INTO amspani_b (pad, extra, dead, id)      SELECT 1, 'e', NULL, 2000 + g FROM generate_series(1, 150) g;
+-- rows the predicate excludes: present in the heap, absent from the index, and
+-- correctly NOT reported as missing
+INSERT INTO amspani_b (pad, extra, dead, id)      SELECT 1, 'e', now(), 3000 + g FROM generate_series(1, 150) g;
+SELECT bt_index_check('amspani_g', heapallindexed => true);
+ bt_index_check 
+----------------
+ 
+(1 row)
+
+SELECT bt_index_parent_check('amspani_g', heapallindexed => true);
+ bt_index_parent_check 
+-----------------------
+ 
+(1 row)
+
+DROP TABLE amspani_a, amspani_b, amspani CASCADE;
 -- cleanup
 DROP TABLE bttest_a;
 DROP TABLE bttest_b;

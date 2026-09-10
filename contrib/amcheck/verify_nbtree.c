@@ -34,6 +34,10 @@
 #include "catalog/index.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_opfamily_d.h"
+#include "catalog/pg_index_partition.h"
+#include "catalog/pg_inherits.h"
+#include "access/spanning.h"
+#include "utils/rel.h"
 #include "common/pg_prng.h"
 #include "lib/bloomfilter.h"
 #include "miscadmin.h"
@@ -132,6 +136,19 @@ typedef struct BtreeCheckState
 	bloom_filter *filter;
 	/* Debug counter */
 	int64		heaptuplespresent;
+
+	/*
+	 * ProgreSQL: heapallindexed on a spanning (GLOBAL) index scans each LEAF of
+	 * the tree in turn rather than the storage-less root, so the callback needs
+	 * to know which leaf it is currently fingerprinting.  The index tuple for a
+	 * leaf's row carries that leaf's partseq in its trailing key column, and no
+	 * heap column holds that value -- FormIndexDatum would fetch the leaf's real
+	 * tableoid -- so the callback stamps it.
+	 */
+	bool		spanning;
+	int32		spanning_partseq;	/* partseq of the leaf being scanned */
+	int			spanning_discrim;	/* index of the discriminator key column */
+	Relation	spanning_leaf;		/* the leaf being scanned, for error text */
 } BtreeCheckState;
 
 /*
@@ -209,6 +226,8 @@ static void bt_child_highkey_check(BtreeCheckState *state,
 								   uint32 target_level);
 static void bt_downlink_missing_check(BtreeCheckState *state, bool rightsplit,
 									  BlockNumber blkno, Page page);
+static void bt_spanning_check_heapallindexed(BtreeCheckState *state,
+											IndexInfo *indexinfo);
 static void bt_tuple_present_callback(Relation index, ItemPointer tid,
 									  Datum *values, bool *isnull,
 									  bool tupleIsAlive, void *checkstate);
@@ -412,21 +431,16 @@ bt_check_every_level(Relation rel, Relation heaprel, bool heapkeyspace,
 	state->snapshot = InvalidSnapshot;
 
 	/*
-	 * ProgreSQL: heapallindexed verification cannot run on a spanning (GLOBAL)
-	 * index.  Its "table" is the storage-less partitioned root (rd_tableam ==
-	 * NULL), so the heap scan that fingerprints table tuples would dereference a
-	 * NULL table AM and crash the backend.  Validating that every heap tuple is
-	 * indexed would require following the partseq -> partition indirection down
-	 * to each leaf, which amcheck does not yet implement.  Reject cleanly rather
-	 * than crash; the structural check (heapallindexed => false) is supported.
+	 * ProgreSQL: heapallindexed on a spanning (GLOBAL) index cannot scan the
+	 * root -- it is storage-less (rd_tableam == NULL), so the fingerprint scan
+	 * would dereference a NULL table AM.  It scans the tree's LEAVES instead
+	 * (see bt_spanning_check_heapallindexed).  state->spanning selects that
+	 * path and tells the fingerprint callback to stamp each leaf's partseq.
 	 */
-	if (state->heapallindexed && RelationIsSpanning(rel))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot verify heap presence for spanning (GLOBAL) index \"%s\"",
-						RelationGetRelationName(rel)),
-				 errdetail("Its table is the storage-less partitioned root, so heapallindexed verification cannot scan it."),
-				 errhint("Run the check with heapallindexed => false to verify index structure.")));
+	state->spanning = state->heapallindexed && RelationIsSpanning(rel);
+	if (state->spanning)
+		state->spanning_discrim =
+			IndexRelationGetNumberOfKeyAttributes(rel) - 1;
 
 	if (state->heapallindexed)
 	{
@@ -560,7 +574,7 @@ bt_check_every_level(Relation rel, Relation heaprel, bool heapkeyspace,
 	if (state->heapallindexed)
 	{
 		IndexInfo  *indexinfo = BuildIndexInfo(state->rel);
-		TableScanDesc scan;
+		TableScanDesc scan = NULL;
 
 		/*
 		 * Create our own scan for table_index_build_scan(), rather than
@@ -568,13 +582,19 @@ bt_check_every_level(Relation rel, Relation heaprel, bool heapkeyspace,
 		 * actually use the MVCC snapshot registered earlier.
 		 *
 		 * Note that table_index_build_scan() calls heap_endscan() for us.
+		 *
+		 * ProgreSQL: NOT for a spanning index.  Its heap is the root, which for
+		 * a declarative parent has no table AM at all -- opening a scan on it
+		 * dereferences a NULL rd_tableam and crashes the backend.  The spanning
+		 * path opens one scan per leaf instead.
 		 */
-		scan = table_beginscan_strat(state->heaprel,	/* relation */
-									 state->snapshot,	/* snapshot */
-									 0, /* number of keys */
-									 NULL,	/* scan key */
-									 true,	/* buffer access strategy OK */
-									 true); /* syncscan OK? */
+		if (!state->spanning)
+			scan = table_beginscan_strat(state->heaprel,	/* relation */
+										 state->snapshot,	/* snapshot */
+										 0, /* number of keys */
+										 NULL,	/* scan key */
+										 true,	/* buffer access strategy OK */
+										 true); /* syncscan OK? */
 
 		/*
 		 * Scan will behave as the first scan of a CREATE INDEX CONCURRENTLY
@@ -602,8 +622,11 @@ bt_check_every_level(Relation rel, Relation heaprel, bool heapkeyspace,
 			 RelationGetRelationName(state->rel),
 			 RelationGetRelationName(state->heaprel));
 
-		table_index_build_scan(state->heaprel, state->rel, indexinfo, true, false,
-							   bt_tuple_present_callback, state, scan);
+		if (state->spanning)
+			bt_spanning_check_heapallindexed(state, indexinfo);
+		else
+			table_index_build_scan(state->heaprel, state->rel, indexinfo, true, false,
+								   bt_tuple_present_callback, state, scan);
 
 		ereport(DEBUG1,
 				(errmsg_internal("finished verifying presence of " INT64_FORMAT " tuples from table \"%s\" with bitset %.2f%% set",
@@ -2741,6 +2764,100 @@ bt_downlink_missing_check(BtreeCheckState *state, bool rightsplit,
 }
 
 /*
+ * bt_spanning_check_heapallindexed
+ *
+ * ProgreSQL: heapallindexed for a spanning (GLOBAL) index.
+ *
+ * A spanning index lives on a root that holds no rows through its own table AM
+ * -- every tuple it covers is in a leaf -- so "is every heap tuple present in
+ * the index" has to be asked of each leaf in turn.  This is the same traversal
+ * spanning_backfill_leaf performs to POPULATE the index; here it probes the
+ * fingerprint instead of inserting.
+ *
+ * Per leaf: resolve its index-local partseq, remap the index's root-relative key
+ * attnums (and, for a partial index, its predicate) onto that leaf by column
+ * name, then scan.  The remap matters -- a leaf whose columns are ordered
+ * differently from the root would otherwise fingerprint the wrong columns -- and
+ * the predicate remap lets table_index_build_scan skip rows the partial index
+ * legitimately does not cover.
+ *
+ * An inheritance root has storage of its own and is therefore part of the leaf
+ * set, not something scanned separately; find_all_inheritors returns it.
+ * Non-storage members (a declarative root, sub-partitioned mid-level nodes) are
+ * skipped.
+ */
+static void
+bt_spanning_check_heapallindexed(BtreeCheckState *state, IndexInfo *indexinfo)
+{
+	Oid			rootOid = RelationGetRelid(state->heaprel);
+	List	   *leafoids;
+	ListCell   *lc;
+	AttrNumber	rootKeyAtts[INDEX_MAX_KEYS];
+	List	   *rootPredicate;
+
+	/* key attnums and predicate are root-relative; re-derived per leaf */
+	memcpy(rootKeyAtts, indexinfo->ii_IndexAttrNumbers,
+		   indexinfo->ii_NumIndexKeyAttrs * sizeof(AttrNumber));
+	rootPredicate = indexinfo->ii_Predicate;
+
+	leafoids = find_all_inheritors(rootOid, AccessShareLock, NULL);
+
+	foreach(lc, leafoids)
+	{
+		Oid				leafOid = lfirst_oid(lc);
+		Relation		leafRel;
+		TableScanDesc	scan;
+
+		leafRel = table_open(leafOid, AccessShareLock);
+
+		/* only storage-bearing relations hold rows of their own */
+		if (leafRel->rd_rel->relkind != RELKIND_RELATION)
+		{
+			table_close(leafRel, AccessShareLock);
+			continue;
+		}
+
+		state->spanning_leaf = leafRel;
+		state->spanning_partseq = SpanningLookupPartseqByRelid(state->rel, leafOid);
+		if (state->spanning_partseq < 0)
+		{
+			/*
+			 * A leaf with no partseq has no entries in this index, so it has
+			 * nothing to verify -- but it also means the index does not cover
+			 * rows that it should.  Report rather than skip silently.
+			 */
+			if (leafRel->rd_rel->reltuples != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INDEX_CORRUPTED),
+						 errmsg("table \"%s\" has no partseq in spanning index \"%s\"",
+								RelationGetRelationName(leafRel),
+								RelationGetRelationName(state->rel)),
+						 errdetail("Its rows cannot be covered by the index, so cross-partition uniqueness is not enforced for them.")));
+			table_close(leafRel, AccessShareLock);
+			continue;
+		}
+
+		/* speak this leaf's column numbers, not the root's */
+		spanning_remap_keyatts_to_leaf(indexinfo, rootKeyAtts, rootPredicate,
+									   rootOid, leafOid);
+
+		scan = table_beginscan_strat(leafRel, state->snapshot, 0, NULL,
+									 true, true);
+
+		elog(DEBUG1, "verifying tuples from \"%s\" are present in spanning index \"%s\" (partseq %d)",
+			 RelationGetRelationName(leafRel), RelationGetRelationName(state->rel),
+			 state->spanning_partseq);
+
+		table_index_build_scan(leafRel, state->rel, indexinfo, true, false,
+							   bt_tuple_present_callback, state, scan);
+
+		table_close(leafRel, AccessShareLock);
+	}
+
+	list_free(leafoids);
+}
+
+/*
  * Per-tuple callback from table_index_build_scan, used to determine if index has
  * all the entries that definitely should have been observed in leaf pages of
  * the target index (that is, all IndexTuples that were fingerprinted by our
@@ -2805,6 +2922,19 @@ bt_tuple_present_callback(Relation index, ItemPointer tid, Datum *values,
 
 	Assert(state->heapallindexed);
 
+	/*
+	 * ProgreSQL: the trailing key column of a spanning index holds the leaf's
+	 * partseq, which is index-local metadata rather than a heap column -- so it
+	 * must be stamped here to match what the write paths stored.  Without this
+	 * the fingerprint would carry the leaf's raw tableoid and every tuple would
+	 * appear to be missing from the index.
+	 */
+	if (state->spanning)
+	{
+		values[state->spanning_discrim] = Int32GetDatum(state->spanning_partseq);
+		isnull[state->spanning_discrim] = false;
+	}
+
 	/* Generate a normalized index tuple for fingerprinting */
 	itup = index_form_tuple(RelationGetDescr(index), values, isnull);
 	itup->t_tid = *tid;
@@ -2815,10 +2945,17 @@ bt_tuple_present_callback(Relation index, ItemPointer tid, Datum *values,
 							IndexTupleSize(norm)))
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
+		/*
+		 * ProgreSQL: for a spanning index, name the LEAF the tuple is in rather
+		 * than the root -- a TID means nothing without knowing which of a tree's
+		 * tables it addresses, and the root often holds no rows at all.
+		 */
 				 errmsg("heap tuple (%u,%u) from table \"%s\" lacks matching index tuple within index \"%s\"",
 						ItemPointerGetBlockNumber(&(itup->t_tid)),
 						ItemPointerGetOffsetNumber(&(itup->t_tid)),
-						RelationGetRelationName(state->heaprel),
+						RelationGetRelationName(state->spanning ?
+												state->spanning_leaf :
+												state->heaprel),
 						RelationGetRelationName(state->rel)),
 				 !state->readonly
 				 ? errhint("Retrying verification using the function bt_index_parent_check() might provide a more specific error.")
