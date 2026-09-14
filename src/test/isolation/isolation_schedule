@@ -123,3 +123,4 @@ test: spanning-unique
 test: spanning-detach
 test: spanning-detach-concurrent
 test: spanning-relcache
+test: spanning-build-locks

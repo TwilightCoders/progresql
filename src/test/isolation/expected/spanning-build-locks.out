@@ -1,0 +1,36 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1begin s1add s2ins s1commit s2dup s2count
+step s1begin: BEGIN;
+step s1add: CREATE UNIQUE INDEX bl_uq ON bl (id) GLOBAL;
+step s2ins: INSERT INTO bl_a VALUES (42, 0); <waiting ...>
+step s1commit: COMMIT;
+step s2ins: <... completed>
+step s2dup: INSERT INTO bl_b VALUES (42, 9);
+ERROR:  duplicate key value violates unique constraint "bl_uq"
+step s2count: SELECT count(*) FROM bl WHERE id = 42;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: s1pk s1rr s2ins s1reidx s1commit s2dup s2count
+step s1pk: ALTER TABLE bl ADD PRIMARY KEY (id) GLOBAL;
+step s1rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM bl_b;
+count
+-----
+    0
+(1 row)
+
+step s2ins: INSERT INTO bl_a VALUES (42, 0);
+step s1reidx: REINDEX INDEX bl_pkey;
+step s1commit: COMMIT;
+step s2dup: INSERT INTO bl_b VALUES (42, 9);
+ERROR:  duplicate key value violates unique constraint "bl_pkey"
+step s2count: SELECT count(*) FROM bl WHERE id = 42;
+count
+-----
+    1
+(1 row)
+

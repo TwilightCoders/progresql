@@ -3733,6 +3733,19 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 		return;
 
 	/*
+	 * ProgreSQL: a spanning index's rows live in the leaves beneath its root,
+	 * so the root's ShareLock alone lets writers keep inserting into the leaves
+	 * while the index is rebuilt, and their rows would be missing from the
+	 * result.  Take the same ShareLock on every leaf now -- before the index's
+	 * AccessExclusiveLock below, because a writer locks its leaf first and the
+	 * index second, and acquiring them in the opposite order would deadlock.
+	 * (REINDEX INDEX has locked the index already, during name lookup, and so
+	 * takes these leaf locks there first; this repeats them harmlessly.)
+	 */
+	if (RelidIsSpanningIndex(indexId))
+		list_free(find_all_inheritors(heapId, ShareLock, NULL));
+
+	/*
 	 * Switch to the table owner's userid, so that any index functions are run
 	 * as that user.  Also lock down security-restricted operations and
 	 * arrange to make GUC variable changes local to this command.
@@ -3923,8 +3936,9 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 	 *
 	 * Must run after ResetReindexProcessing so the index is openable again.
 	 */
-	if (RelationIsSpanning(iRel))
-		BuildSpanningIndexFromPartitions(heapRelation, indexId);
+	if (RelationIsSpanning(iRel) &&
+		BuildSpanningIndexFromPartitions(heapRelation, indexId, true))
+		indexInfo->ii_BrokenHotChain = true;
 
 	/*
 	 * If the index is marked invalid/not-ready/dead (ie, it's from a failed

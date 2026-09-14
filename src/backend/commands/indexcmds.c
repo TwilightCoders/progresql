@@ -1431,7 +1431,7 @@ DefineIndex(Oid tableId,
 	 * touch it here.
 	 */
 	if (progresql_bypass && OidIsValid(indexRelationId) && !IsBinaryUpgrade)
-		BuildSpanningIndexFromPartitions(rel, indexRelationId);
+		(void) BuildSpanningIndexFromPartitions(rel, indexRelationId, false);
 
 	if (partitioned && !progresql_bypass)
 	{
@@ -3185,6 +3185,18 @@ RangeVarCallbackForReindexIndex(const RangeVar *relation,
 		{
 			LockRelationOid(table_oid, table_lockmode);
 			state->locked_table_oid = table_oid;
+
+			/*
+			 * ProgreSQL: a spanning index's rows live in the leaves beneath the
+			 * table, and a writer locks its leaf before the index, so the leaves
+			 * must be locked here too -- before the index itself is locked, not
+			 * later in reindex_index().  (CONCURRENTLY is refused for spanning
+			 * indexes; the leaf locks are not released on a lookup retry, which
+			 * only holds them longer than needed.)
+			 */
+			if ((state->params.options & REINDEXOPT_CONCURRENTLY) == 0 &&
+				RelidIsSpanningIndex(relId))
+				list_free(find_all_inheritors(table_oid, ShareLock, NULL));
 		}
 	}
 }

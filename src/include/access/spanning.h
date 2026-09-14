@@ -84,7 +84,8 @@ extern void progresql_clean_spanning_indexes_for_partition(Relation partRel,
 														   bool drop_map);
 extern void progresql_backfill_spanning_indexes_for_attached_partition(Relation attachrel);
 extern void progresql_rebuild_spanning_for_rewritten_partition(Oid relid);
-extern void BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId);
+extern bool BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId,
+											 bool isreindex);
 /*
  * Remap a spanning index's root-relative user-key attnums -- and, for a partial
  * index, its root-relative predicate -- to a leaf, by column name.

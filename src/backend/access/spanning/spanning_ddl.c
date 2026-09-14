@@ -27,6 +27,7 @@
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "catalog/index.h"
+#include "catalog/indexing.h"
 #include "catalog/partition.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_index_partition.h"
@@ -567,6 +568,40 @@ spanning_remap_keyatts_to_leaf(IndexInfo *idxInfo, const AttrNumber *rootKeyAtts
 	}
 }
 
+/* per-leaf state for spanning_backfill_callback */
+typedef struct SpanningBackfillState
+{
+	Relation	idxRel;
+	Relation	heapRel;
+	IndexInfo  *idxInfo;
+	int32		partseq;
+} SpanningBackfillState;
+
+/* table_index_build_scan callback for spanning_backfill_leaf */
+static void
+spanning_backfill_callback(Relation index, ItemPointer tid, Datum *values,
+						   bool *isnull, bool tupleIsAlive, void *state)
+{
+	SpanningBackfillState *bstate = (SpanningBackfillState *) state;
+	int			k;
+
+	/* Trailing key column: this leaf's partseq. */
+	k = bstate->idxInfo->ii_NumIndexKeyAttrs - 1;
+	values[k] = Int32GetDatum(bstate->partseq);
+	isnull[k] = false;
+
+	/*
+	 * UNIQUE_CHECK_YES so pre-existing cross-leaf duplicates are caught.  A
+	 * tuple version that is not alive (recently dead, or deleted earlier in
+	 * this transaction) is indexed for the snapshots that can still see it but
+	 * must not be checked, as a stock build leaves such tuples out of its
+	 * uniqueness pass.
+	 */
+	index_insert(bstate->idxRel, values, isnull, tid, bstate->heapRel,
+				 tupleIsAlive ? UNIQUE_CHECK_YES : UNIQUE_CHECK_NO,
+				 false, bstate->idxInfo);
+}
+
 /*
  * spanning_backfill_leaf
  *
@@ -590,11 +625,28 @@ spanning_remap_keyatts_to_leaf(IndexInfo *idxInfo, const AttrNumber *rootKeyAtts
  *                index being spanning, and resolves the real heap from the
  *                stored partseq.
  *
- * The caller must have an active snapshot pushed -- table_beginscan reads
- * GetActiveSnapshot() and DDL does not push one automatically.  Only relations
- * with physical storage are spanning leaves; intermediate parents the tree-walk
- * returns (the declarative root, sub-partitioned mid-level nodes, abstract
- * inheritance parents) hold no rows of their own and are skipped here.
+ * The leaf is scanned the way a stock CREATE INDEX scans its heap, via
+ * table_index_build_scan: under SnapshotAny, so every tuple version some
+ * transaction may still see is indexed (recently-dead ones without a uniqueness
+ * check), and with heap-only tuples indexed at their HOT chain's root TID.  An
+ * ordinary MVCC scan got both wrong.  It indexed a HOT-updated row at the
+ * heap-only tuple's own TID, which no index fetch can follow, so the row was
+ * invisible to the uniqueness probe and a duplicate key was accepted; and it
+ * saw only rows committed as of its snapshot.
+ *
+ * The leaf is locked in ShareLock and the lock is kept until end of
+ * transaction, as stock index builds hold ShareLock on their heap.  A spanning
+ * index's rows live in the leaves, not in the relation the index is defined on,
+ * so the root's lock alone excludes no writer: a row inserted into a leaf while
+ * the build ran was missing from the result (REINDEX), or was written by a
+ * backend that could not yet see the new index (CREATE INDEX, ATTACH).
+ *
+ * The caller must have an active snapshot pushed (partseq allocation and the
+ * uniqueness probe read catalogs).  Only relations with physical storage are
+ * spanning leaves; intermediate parents the tree-walk returns (the declarative
+ * root, sub-partitioned mid-level nodes, abstract inheritance parents) hold no
+ * rows of their own and are skipped here.  If the scan meets a broken HOT chain
+ * it sets idxInfo->ii_BrokenHotChain, exactly as for a stock build.
  */
 static void
 spanning_backfill_leaf(Relation idxRel, IndexInfo *idxInfo,
@@ -602,18 +654,13 @@ spanning_backfill_leaf(Relation idxRel, IndexInfo *idxInfo,
 					   Oid rootOid, Oid leafOid, Relation heapRel)
 {
 	Relation	leafRel;
-	TupleTableSlot *slot;
-	TableScanDesc scan;
-	Datum		values[INDEX_MAX_KEYS];
-	bool		isnull[INDEX_MAX_KEYS];
-	int32		partseq;
-	EState	   *estate = NULL;
+	SpanningBackfillState bstate;
 
-	leafRel = table_open(leafOid, AccessShareLock);
+	leafRel = table_open(leafOid, ShareLock);
 
 	if (leafRel->rd_rel->relkind != RELKIND_RELATION)
 	{
-		table_close(leafRel, AccessShareLock);
+		table_close(leafRel, NoLock);
 		return;
 	}
 
@@ -623,52 +670,21 @@ spanning_backfill_leaf(Relation idxRel, IndexInfo *idxInfo,
 	 * For a freshly created, still-empty leaf this just allocates the partseq
 	 * so later INSERTs resolve; the scan below is then a no-op.
 	 */
-	partseq = SpanningGetOrAllocPartseq(idxRel, leafOid);
+	bstate.idxRel = idxRel;
+	bstate.heapRel = heapRel;
+	bstate.idxInfo = idxInfo;
+	bstate.partseq = SpanningGetOrAllocPartseq(idxRel, leafOid);
 
-	/* read this leaf's columns by name (layout may differ from the root) */
+	/*
+	 * Read this leaf's columns by name (layout may differ from the root).  The
+	 * build scan evaluates a partial index's predicate itself, so only rows the
+	 * predicate accepts reach the callback.
+	 */
 	spanning_remap_keyatts_to_leaf(idxInfo, rootKeyAtts, rootPredicate,
 								   rootOid, leafOid);
 
-	/* a partial index needs an expression context to test its predicate */
-	if (idxInfo->ii_Predicate != NIL)
-		estate = CreateExecutorState();
-
-	slot = table_slot_create(leafRel, NULL);
-	scan = table_beginscan(leafRel, GetActiveSnapshot(), 0, NULL);
-
-	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
-	{
-		int			k;
-
-		/*
-		 * A partial index covers only the rows its predicate accepts; the rest
-		 * must not be backfilled, or the index would enforce uniqueness over
-		 * rows it does not describe (and could fail to build over pre-existing
-		 * data that is perfectly legal under the declared predicate).
-		 */
-		if (estate != NULL)
-		{
-			ResetPerTupleExprContext(estate);
-			if (!spanning_index_predicate_holds(idxInfo, slot, estate))
-				continue;
-		}
-
-		FormIndexDatum(idxInfo, slot, NULL, values, isnull);
-
-		/* Trailing key column: this leaf's partseq. */
-		k = idxInfo->ii_NumIndexKeyAttrs - 1;
-		values[k] = Int32GetDatum(partseq);
-		isnull[k] = false;
-
-		/* UNIQUE_CHECK_YES so pre-existing cross-leaf duplicates are caught. */
-		index_insert(idxRel, values, isnull, &slot->tts_tid,
-					 heapRel, UNIQUE_CHECK_YES, false, idxInfo);
-	}
-
-	table_endscan(scan);
-	ExecDropSingleTupleTableSlot(slot);
-	if (estate != NULL)
-		FreeExecutorState(estate);
+	table_index_build_scan(leafRel, idxRel, idxInfo, true, false,
+						   spanning_backfill_callback, &bstate, NULL);
 
 	/*
 	 * Reset this leaf's cached relcache state.  Adding a spanning index changes
@@ -683,7 +699,8 @@ spanning_backfill_leaf(Relation idxRel, IndexInfo *idxInfo,
 	 */
 	CacheInvalidateRelcacheByRelid(leafOid);
 
-	table_close(leafRel, AccessShareLock);
+	/* keep ShareLock until commit; see above */
+	table_close(leafRel, NoLock);
 }
 
 /*
@@ -712,7 +729,7 @@ progresql_backfill_spanning_indexes_for_attached_partition(Relation attachrel)
 	 * every case the storage-bearing leaves of its own subtree are what must be
 	 * registered (partseq) and backfilled into the ancestor spanning indexes.
 	 */
-	leafoids = find_all_inheritors(RelationGetRelid(attachrel), AccessShareLock, NULL);
+	leafoids = find_all_inheritors(RelationGetRelid(attachrel), ShareLock, NULL);
 
 	/*
 	 * Spanning roots above the attaching relation -- declarative partition roots
@@ -850,12 +867,18 @@ progresql_rebuild_spanning_for_rewritten_partition(Oid relid)
  * CONSTRAINT on a non-empty table, so cross-partition uniqueness checks
  * miss pre-existing rows.
  *
- * For each live tuple in each partition we compute the index key
- * (user_columns... + tableoid) via FormIndexDatum and call index_insert with
- * UNIQUE_CHECK_YES so that pre-existing duplicates are caught.
+ * Each leaf is scanned as a stock index build scans its heap and is left
+ * ShareLocked until commit (see spanning_backfill_leaf); UNIQUE_CHECK_YES on
+ * the live tuples catches pre-existing duplicates.
+ *
+ * isreindex is false when the index is new.  Then, as index_build does, a
+ * broken HOT chain marks the index indcheckxmin so that transactions older than
+ * the build do not use it.  A REINDEX leaves that decision to its caller, so
+ * the broken-HOT-chain result is also returned.
  */
-void
-BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId)
+bool
+BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId,
+								 bool isreindex)
 {
 	Relation	idxRel;
 	IndexInfo  *idxInfo;
@@ -864,9 +887,11 @@ BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId)
 	List	   *leafoids;
 	ListCell   *lc;
 	Snapshot	snapshot;
+	bool		brokenHotChain;
 
 	idxRel = index_open(indexRelationId, RowExclusiveLock);
 	idxInfo = BuildIndexInfo(idxRel);
+	idxInfo->ii_BrokenHotChain = false;
 	/* key attnums and predicate are root-relative; remapped per leaf by name */
 	memcpy(rootKeyAtts, idxInfo->ii_IndexAttrNumbers,
 		   idxInfo->ii_NumIndexKeyAttrs * sizeof(AttrNumber));
@@ -878,14 +903,15 @@ BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId)
 	 * (INHERITS), or a mix of both.  find_all_inheritors walks pg_inherits
 	 * recursively and returns the root plus all descendants; spanning_backfill_leaf
 	 * skips the non-storage parents among them (only leaves actually hold rows).
+	 * Lock them in ShareLock straight away rather than upgrading later.
 	 */
-	leafoids = find_all_inheritors(RelationGetRelid(rel), AccessShareLock, NULL);
+	leafoids = find_all_inheritors(RelationGetRelid(rel), ShareLock, NULL);
 
 	/*
-	 * Push the transaction snapshot as active so that heap visibility checks
-	 * inside table_scan_getnextslot (and the btree uniqueness check path) can
-	 * satisfy the snapshot active_count assertions.  DDL commands do not
-	 * push a snapshot automatically, so we must do it explicitly here.
+	 * Push the transaction snapshot as active so that the catalog lookups and
+	 * the btree uniqueness check path can satisfy the snapshot active_count
+	 * assertions.  DDL commands do not push a snapshot automatically, so we must
+	 * do it explicitly here.
 	 */
 	snapshot = GetTransactionSnapshot();
 	PushActiveSnapshot(snapshot);
@@ -902,5 +928,30 @@ BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId)
 
 	PopActiveSnapshot();
 
+	brokenHotChain = idxInfo->ii_BrokenHotChain;
+
+	if (brokenHotChain && !isreindex)
+	{
+		Relation	pg_index;
+		HeapTuple	indexTuple;
+		Form_pg_index indexForm;
+
+		pg_index = table_open(IndexRelationId, RowExclusiveLock);
+		indexTuple = SearchSysCacheCopy1(INDEXRELID,
+										 ObjectIdGetDatum(indexRelationId));
+		if (!HeapTupleIsValid(indexTuple))
+			elog(ERROR, "cache lookup failed for index %u", indexRelationId);
+		indexForm = (Form_pg_index) GETSTRUCT(indexTuple);
+		if (!indexForm->indcheckxmin)
+		{
+			indexForm->indcheckxmin = true;
+			CatalogTupleUpdate(pg_index, &indexTuple->t_self, indexTuple);
+		}
+		heap_freetuple(indexTuple);
+		table_close(pg_index, RowExclusiveLock);
+	}
+
 	index_close(idxRel, RowExclusiveLock);
+
+	return brokenHotChain;
 }

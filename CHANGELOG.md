@@ -7,6 +7,36 @@ Newest first.
 ## Unreleased
 
 ### Fixed
+- **Building a spanning index from existing rows no longer misses rows.** Every
+  path that fills a `GLOBAL` index from rows already in its leaves — `CREATE
+  INDEX`, `ADD CONSTRAINT`, `REINDEX`, `ATTACH PARTITION`, `INHERIT`, and the
+  rebuild after `VACUUM FULL` / `CLUSTER` / a rewriting `ALTER TABLE` — had two
+  defects, both of which left rows without index entries and so let a duplicate
+  key into another leaf:
+
+  - **HOT-updated rows were indexed at the wrong TID.** The leaves were read with
+    an ordinary scan, which returns an updated row at its heap-only tuple's own
+    TID. No index fetch can start from such a TID, so the uniqueness probe treated
+    the row as gone. Any row whose non-key columns had been updated before the
+    build was unprotected afterwards.
+  - **Leaves stayed writable during the build.** Only the root was locked, but a
+    spanning index's rows live in the leaves. A row inserted into a leaf while
+    `REINDEX` ran was missing from the rebuilt index (measured: 409,508 entries
+    for 430,000 rows after 30,000 concurrent inserts into one child), and a row
+    written during `CREATE INDEX` went to a backend that could not yet see the
+    index. In a `REPEATABLE READ` transaction, rows committed after its snapshot
+    were missed as well.
+
+  The leaves are now read the way a stock index build reads its table
+  (`table_index_build_scan`: HOT chain root TIDs, every live and recently-dead
+  version), and each leaf is held in `ShareLock` until commit. `REINDEX INDEX`
+  takes those leaf locks before it locks the index, matching the order a writer
+  uses, so a concurrent writer waits rather than deadlocking.
+
+  An index built by an earlier release can be missing entries for either reason.
+  `bt_index_check(idx, heapallindexed => true)` reports them; after upgrading,
+  `REINDEX` repairs them.
+
 - **`ALTER TABLE ... NO INHERIT` now removes the departing child's foreign-key
   clones.** A child joining a spanning tree acquires the referenced-side clone of
   every foreign key targeting a spanning ancestor; nothing removed them when it

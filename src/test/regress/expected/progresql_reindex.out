@@ -136,6 +136,78 @@ ERROR:  duplicate key value violates unique constraint "pb_g"
 DETAIL:  Key (id)=(100001) already exists.
 RESET min_parallel_table_scan_size;
 RESET max_parallel_maintenance_workers;
+-- ------------------------------------------------------- HOT-updated rows
+-- Every path that fills a spanning index from existing rows (CREATE / ADD
+-- CONSTRAINT, REINDEX, INHERIT, ATTACH, and the post-rewrite rebuild) must index
+-- a HOT-updated row at its HOT chain's root TID, as a stock build does.  An
+-- MVCC scan indexed it at the heap-only tuple's own TID instead; no index fetch
+-- can follow such a TID, so the uniqueness probe treated the row as gone and
+-- accepted a duplicate of its key.  "v" is not a key column, so each UPDATE
+-- below is HOT.
+CREATE TABLE ht (id int NOT NULL, v int);
+CREATE TABLE ht_a () INHERITS (ht);
+CREATE TABLE ht_b () INHERITS (ht);
+INSERT INTO ht_a SELECT g, 0 FROM generate_series(1, 10) g;
+UPDATE ht_a SET v = 1 WHERE id = 1;
+ALTER TABLE ht ADD PRIMARY KEY (id) GLOBAL;
+INSERT INTO ht_b VALUES (1, 9);                  -- dup (ADD CONSTRAINT)
+ERROR:  duplicate key value violates unique constraint "ht_pkey"
+DETAIL:  Key (id)=(1) already exists.
+UPDATE ht_a SET v = 1 WHERE id = 2;
+REINDEX INDEX ht_pkey;
+INSERT INTO ht_b VALUES (2, 9);                  -- dup (REINDEX INDEX)
+ERROR:  duplicate key value violates unique constraint "ht_pkey"
+DETAIL:  Key (id)=(2) already exists.
+UPDATE ht_a SET v = 1 WHERE id = 3;
+REINDEX TABLE ht;
+INSERT INTO ht_b VALUES (3, 9);                  -- dup (REINDEX TABLE)
+ERROR:  duplicate key value violates unique constraint "ht_pkey"
+DETAIL:  Key (id)=(3) already exists.
+CREATE TABLE ht_x (id int NOT NULL, v int);
+INSERT INTO ht_x SELECT g, 0 FROM generate_series(101, 110) g;
+UPDATE ht_x SET v = 1 WHERE id = 101;
+ALTER TABLE ht_x INHERIT ht;
+INSERT INTO ht_b VALUES (101, 9);                -- dup (INHERIT)
+ERROR:  duplicate key value violates unique constraint "ht_pkey"
+DETAIL:  Key (id)=(101) already exists.
+UPDATE ht_x SET v = 2 WHERE id = 102;
+VACUUM FULL ht_x;
+INSERT INTO ht_b VALUES (102, 9);                -- dup (rewrite)
+ERROR:  duplicate key value violates unique constraint "ht_pkey"
+DETAIL:  Key (id)=(102) already exists.
+SELECT count(*) AS rows FROM ht;
+ rows 
+------
+   20
+(1 row)
+
+CREATE TABLE hd (id int NOT NULL, k int NOT NULL, v int,
+    PRIMARY KEY (id) GLOBAL) PARTITION BY LIST (k);
+CREATE TABLE hd0 PARTITION OF hd FOR VALUES IN (0);
+CREATE TABLE hd1 (id int NOT NULL, k int NOT NULL, v int);
+INSERT INTO hd1 SELECT g, 1, 0 FROM generate_series(1, 10) g;
+UPDATE hd1 SET v = 1 WHERE id = 1;
+ALTER TABLE hd ATTACH PARTITION hd1 FOR VALUES IN (1);
+INSERT INTO hd VALUES (1, 0, 9);                 -- dup (ATTACH)
+ERROR:  duplicate key value violates unique constraint "hd_pkey"
+DETAIL:  Key (id)=(1) already exists.
+UPDATE hd1 SET v = 1 WHERE id = 2;
+REINDEX INDEX hd_pkey;
+INSERT INTO hd VALUES (2, 0, 9);                 -- dup (REINDEX, declarative)
+ERROR:  duplicate key value violates unique constraint "hd_pkey"
+DETAIL:  Key (id)=(2) already exists.
+SELECT count(*) AS rows FROM hd;
+ rows 
+------
+   10
+(1 row)
+
+DROP TABLE hd CASCADE;
+DROP TABLE ht CASCADE;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to table ht_a
+drop cascades to table ht_b
+drop cascades to table ht_x
 DROP TABLE pb_c, pb CASCADE;
 DROP TABLE rw_c, rw CASCADE;
 DROP TABLE rx_a, rx_b, rx CASCADE;

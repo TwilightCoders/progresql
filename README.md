@@ -260,8 +260,10 @@ partition tree (`tablecmds.c`, `index.c`, `heap.c`):
 - **ATTACH** — allocate the attaching partition's `partseq` and backfill its
   existing rows into the spanning index.
 - **REINDEX** — `index_build` leaves the root index empty (the root has no
-  storage), so the rebuild repopulates `(key, partseq)` from every live row in
-  every partition.
+  storage), so the rebuild repopulates `(key, partseq)` from every row in every
+  partition. Like CREATE and ATTACH, it scans each leaf the way a stock index
+  build scans its table and holds `ShareLock` on every leaf until commit, since
+  locking the root alone would leave the leaves writable.
 - **COPY** — flows through the executor INSERT path, so it's covered for free.
 - **dump / restore / `pg_upgrade`** — `pg_get_indexdef` / `pg_get_constraintdef`
   and `pg_dump` clip the trailing discriminator and emit `GLOBAL`, so a dump
