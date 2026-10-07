@@ -12,12 +12,15 @@ monitoring layer actively trying to verify itself. Then two deliberate sweeps of
 the same ground — auditing for the predicate in section 2, and walking the
 command surface asking what each command does to a spanning index.
 
-Fourteen defects have come out of it, and **all but one were silent — no error,
-no slowdown, no log line.** That is the finding worth carrying forward, more than
-any individual bug. The exception is 3.8, which failed loudly in both its forms:
-a bare I/O error, or a backend abort, depending on the column's target type. It
-is in this document anyway, because the obvious fix for it would have made it
-silent — see there.
+Fourteen defects have come out of it so far (counting 3.3, 3.5 and 3.6 as the
+multiple instances each of them is), and **all but two were silent — no error, no
+slowdown, no log line.** That is the finding worth carrying forward, more than any
+individual bug.
+
+The two loud ones are 3.8 and 3.10, and each is here for a reason beyond itself.
+3.8's obvious fix would have made it silent. 3.10 was the first thing the
+invariant suite found, which is the evidence for §4 item 2 that the rest of this
+document could only argue for.
 
 ---
 
@@ -304,7 +307,43 @@ ordinary thing to do to a bulk-load table. Note which check caught it:
 index tuple` — 3.1's work doing exactly its job, on the one finding here whose
 damage arrives long after the command that caused it.
 
-### 3.10 Scan counts do not mean what an operator expects — **DOCUMENTED**
+### 3.10 A rewrite re-inserted the subtree it had not retired — **FIXED**
+
+The first finding of the invariant suite (§4 item 2), on its first run.
+
+`VACUUM FULL`, `CLUSTER` and a rewriting `ALTER TABLE` all failed on a spanning
+tree deeper than one level:
+
+```
+ERROR:  duplicate key value violates unique constraint "mt_g"
+DETAIL:  Key (id)=(11) already exists.
+```
+
+— on a key that is unique. Id 11 is the first row of the rewritten relation's
+*child*.
+
+The rewrite retires the entries of the one relation it rewrote, then called the
+join path to re-insert them. That path takes a whole **subtree**, correctly, since
+`ATTACH` and `INHERIT` graft in a subtree none of which is registered yet. A
+rewrite relocated exactly one relation's tuples; its descendants were untouched,
+keep their `partseq` (the get-or-allocate finds a map row the clean never
+deleted), and still hold their entries — so re-inserting them met the identical
+entry it was about to write, under `UNIQUE_CHECK_YES`.
+
+Present since `d561fbc5f84` (2026-06-03), the commit that added the rewrite
+rebuild. **Four months, on the one operation an operator reaches for to reclaim
+space, on the exact tree shape this feature exists for** — the production corpus
+is a ~25-table inheritance tree. It failed loudly, so nothing was corrupted; what
+it cost was the ability to compact that tree at all.
+
+**Cost:** none to data, and it is the only finding in this document that a user
+would certainly have reported. It is listed anyway because of *how* it was found.
+Every earlier entry came from a pattern audit or a hand measurement, each of
+which had to be thought of first. This one fell out of a suite that simply
+asserts four properties after every operation — which is precisely the argument
+§4 item 2 was making, now with evidence.
+
+### 3.11 Scan counts do not mean what an operator expects — **DOCUMENTED**
 
 `plancat.c` skips spanning indexes outright: rows live in the leaves, the root has
 no storage, and the appended discriminator makes the key shape useless for
@@ -333,7 +372,7 @@ Neither fact changes the advice, but both change what a monitoring rule can
 assert. Written up in [`docs/ops/monitoring-spanning-indexes.md`](../ops/monitoring-spanning-indexes.md),
 with the measurements.
 
-### 3.11 The self-heal pathology — a warning owed to consumers
+### 3.12 The self-heal pathology — a warning owed to consumers
 
 A monitoring layer paired `bt_index_check` with automatic `REINDEX` of anything
 it called corrupt. `REINDEX` rebuilt the index empty; `bt_index_check` returns
@@ -346,7 +385,7 @@ consumer pairing detect-with-auto-repair against this fork can reproduce it.
 **Do not auto-repair a spanning index on the basis of a structural check.** Until
 3.1 lands, verification and repair must not be wired to each other.
 
-### 3.12 Non-recursive row counts against an inheritance tree
+### 3.13 Non-recursive row counts against an inheritance tree
 
 Two independent consumers each counted a root's depth-1 children and missed a
 deep child holding most of the volume — one reported 1,105,275 rows against a real
@@ -366,19 +405,28 @@ individual bugs:
 1. ~~**Make `heapallindexed` work for spanning indexes** (3.1).~~ **Done in
    0.2.9** — the traversal was indeed already solved by `spanning_backfill_leaf`;
    the fingerprint pass now walks the same leaf set and probes instead of
-   inserting. This retires 3.11 as a hazard (a structural check is no longer the
-   only check available) and gives 3.12 a supported answer.
-2. **An invariant assertion suite** rather than symptom detection, per section 1 —
-   entries vs recursive rows, clone counts across `INHERIT`/`NO INHERIT`, entry
-   count stable across rebuild, **and the spanning marker still set**. These are
-   the checks that found everything here. 3.6 adds the marker to the list and is
-   the argument for the suite: it is the one finding that the best available
-   check certified as healthy.
+   inserting. This retires 3.12 as a hazard (a structural check is no longer the
+   only check available) and gives 3.13 a supported answer.
+2. ~~**An invariant assertion suite** rather than symptom detection, per section
+   1.~~ **Done** — `src/test/regress/sql/progresql_invariants.sql`: 24 assertion
+   points over an inheritance tree (three levels) and a declarative one,
+   asserting after every mutating operation that the marker is set, every
+   storage-bearing leaf is mapped, there is no entry shortfall against a
+   recursive row count, and `heapallindexed` passes. A healthy step prints
+   nothing, so a regression names the operation, the invariant and the
+   measurement.
+
+   It found 3.10 on its first run. Two notes from building it. The obvious
+   assertion, `entries == rows`, is **wrong** — `DETACH`, `TRUNCATE` and a
+   rewrite leave retired entries in place by design, so only a *shortfall* is a
+   failure. And the marker check earns its place from 3.6: that is the one
+   finding the best available check certified as healthy, because once the marker
+   is gone there is nothing left to check.
 3. ~~**The `NO INHERIT` counterpart** (3.4).~~ **Done in 0.2.9.**
-4. ~~**Operator-facing documentation** of 3.10 and 3.11, where someone reading a
+4. ~~**Operator-facing documentation** of 3.11 and 3.12, where someone reading a
    dashboard will meet it.~~ **Done** —
    [`docs/ops/monitoring-spanning-indexes.md`](../ops/monitoring-spanning-indexes.md).
-   Writing it corrected 3.10's own claim (see there) and produced the two
+   Writing it corrected 3.11's own claim (see there) and produced the two
    recipes that were missing: the full-index live-entry count, and the warning
    that `bt_page_items(idx, 1)` reads a single page — it reported 262 entries for
    an index of 80,000 rows, which reads as catastrophic loss and is nothing.
@@ -411,9 +459,9 @@ individual bugs:
 
 ## 5. The durable lesson
 
-Three were found by measuring an invariant; the rest by auditing for a pattern or
-sweeping the command surface. **None** by something failing loudly, because none
-of them can fail loudly. A feature whose failures are silent by construction cannot be hardened by
+Three were found by measuring an invariant by hand, one by a suite that asserts
+those invariants automatically, and the rest by auditing for a pattern or sweeping
+the command surface. **None** by a report from the field. A feature whose failures are silent by construction cannot be hardened by
 waiting — only by asserting, and by asking of every new behaviour what the
 inheritance case does, what the undo does, and which sibling entry points reach
 the same code.

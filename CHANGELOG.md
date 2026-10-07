@@ -36,6 +36,18 @@ Newest first.
   A declarative root was never affected: stock's own refusals cover it. Both
   defects were the inheritance half of a rule applied only to partitioning.
 
+- **`VACUUM FULL`, `CLUSTER` and a rewriting `ALTER TABLE` now work on a tree
+  deeper than one level.** Each failed outright with `duplicate key value
+  violates unique constraint` on a key that was in fact unique — the first row
+  of the rewritten relation's *child*. The rewrite retired the entries of the one
+  relation it rewrote, then re-inserted that relation's whole subtree. A
+  descendant was not rewritten, keeps its `partseq`, and still has its entries,
+  so the re-insertion met the identical entry it was about to write. Present
+  since the rewrite rebuild was introduced in June; it failed loudly, so nothing
+  was ever corrupted, but offline compaction of a multi-level inheritance tree
+  was impossible. The rewrite now re-inserts only the relation it rewrote; the
+  `ATTACH`/`INHERIT` path still takes the whole subtree, which is correct there.
+
 - **A spanning index can no longer be separated from its rows' persistence.** A
   `GLOBAL` index describes rows in every table of its hierarchy, so it and all of
   them must be logged or unlogged together. Stock never states that invariant
