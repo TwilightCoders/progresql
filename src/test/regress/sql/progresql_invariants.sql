@@ -26,7 +26,9 @@
 --                          TRUNCATE and a leaf rewrite retire entries with a
 --                          non-durable LP_DEAD hint and re-map the leaf to a
 --                          fresh partseq, leaving the old ones inert until a
---                          page is modified or vacuumed.
+--                          page is modified or vacuumed.  The row count honours
+--                          a partial index's predicate: those rows are
+--                          legitimately absent from the index.
 --   heapallindexed      -- the authoritative check, and the only one that sees a
 --                          hollow index. Not optional: the structural check
 --                          passes on an empty btree, which is what a hollow
@@ -39,13 +41,16 @@ CREATE FUNCTION spanning_check(idx regclass)
 RETURNS TABLE (invariant text, ok boolean, detail text) LANGUAGE plpgsql AS $fn$
 DECLARE
     root      regclass;
+    pred      text;
     n_rows    bigint;
     n_live    bigint;
     n_leaves  bigint;
     n_mapped  bigint;
     amc       text := 'pass';
 BEGIN
-    SELECT indrelid::regclass INTO root FROM pg_index WHERE indexrelid = idx;
+    SELECT indrelid::regclass, pg_get_expr(indpred, indrelid)
+      INTO root, pred
+      FROM pg_index WHERE indexrelid = idx;
 
     RETURN QUERY SELECT 'marker set', pg_index_is_global(idx), NULL::text;
 
@@ -62,7 +67,11 @@ BEGIN
     RETURN QUERY SELECT 'every leaf mapped', n_leaves = n_mapped,
                         format('%s storage-bearing, %s mapped', n_leaves, n_mapped);
 
-    EXECUTE format('SELECT count(*) FROM %s', root) INTO n_rows;
+    -- A partial index only covers the rows its predicate accepts, so compare
+    -- against those.  Counting every row instead reports a shortfall of exactly
+    -- the excluded rows -- on a healthy index.
+    EXECUTE format('SELECT count(*) FROM %s WHERE %s', root,
+                   coalesce(pred, 'true')) INTO n_rows;
     WITH blks AS (
         SELECT b AS blkno FROM generate_series(
             1, (pg_relation_size(idx) / current_setting('block_size')::bigint) - 1) AS b
@@ -189,6 +198,77 @@ SELECT * FROM spanning_assert('declarative: TRUNCATE of a partition', 'dvi_pkey'
 INSERT INTO dvi VALUES (1, 1, 'dup');
 SELECT count(*) AS rows FROM dvi;
 
+-- ------------------------------------------------------- index shapes
+-- The backfill reads each leaf through spanning_remap_keyatts_to_leaf, which
+-- translates the index's root-relative key attnums (and a partial index's
+-- predicate) onto that leaf by name. Everything above exercises one shape -- a
+-- single-column key. These run the shape-sensitive operations against the other
+-- three, because that remap is where a shape can go wrong: a composite key has
+-- more attnums to translate, a partial index has a predicate to translate as
+-- well, and an INCLUDE payload puts non-key attributes after the discriminator.
+CREATE TABLE sh (id int NOT NULL, t text NOT NULL, pay text, dead timestamptz);
+CREATE TABLE sh_a () INHERITS (sh);
+CREATE TABLE sh_c () INHERITS (sh_a);
+CREATE TABLE sh_x (pay text, dead timestamptz, id int NOT NULL, t text NOT NULL);
+
+-- composite key
+CREATE UNIQUE INDEX sh_g ON sh (id, t) GLOBAL;
+INSERT INTO sh_a SELECT g, 'a', 'p', NULL FROM generate_series(1, 20) g;
+INSERT INTO sh_c SELECT g, 'c', 'p', NULL FROM generate_series(21, 40) g;
+SELECT * FROM spanning_assert('composite: populated', 'sh_g');
+REINDEX INDEX sh_g;
+SELECT * FROM spanning_assert('composite: REINDEX', 'sh_g');
+VACUUM FULL sh_a;
+SELECT * FROM spanning_assert('composite: VACUUM FULL of a mid-level', 'sh_g');
+INSERT INTO sh_c VALUES (1, 'a', 'p', NULL);     -- dup on the whole key
+INSERT INTO sh_c VALUES (1, 'z', 'p', NULL);     -- not a dup: t differs
+SELECT * FROM spanning_assert('composite: after a rejected duplicate', 'sh_g');
+DROP INDEX sh_g;
+
+-- partial: the predicate is translated per leaf too, and the rows it excludes
+-- are legitimately absent from the index
+TRUNCATE sh_a;
+TRUNCATE sh_c;
+INSERT INTO sh_a SELECT g, 'a', 'p', NULL   FROM generate_series(1, 20) g;
+INSERT INTO sh_c SELECT g, 'c', 'p', NULL   FROM generate_series(21, 40) g;
+INSERT INTO sh_c SELECT g, 'c', 'p', now()  FROM generate_series(41, 60) g;
+CREATE UNIQUE INDEX sh_g ON sh (id) WHERE dead IS NULL GLOBAL;
+SELECT * FROM spanning_assert('partial: populated', 'sh_g');
+REINDEX INDEX sh_g;
+SELECT * FROM spanning_assert('partial: REINDEX', 'sh_g');
+VACUUM FULL sh_c;
+SELECT * FROM spanning_assert('partial: VACUUM FULL of a leaf', 'sh_g');
+INSERT INTO sh_c VALUES (1, 'c', 'p', NULL);     -- dup: predicate accepts it
+INSERT INTO sh_c VALUES (1, 'c', 'p', now());    -- allowed: predicate excludes it
+SELECT * FROM spanning_assert('partial: a predicate-excluded duplicate', 'sh_g');
+-- a leaf whose columns are in a different order joins, so the remap is real
+INSERT INTO sh_x (id, t, pay, dead) SELECT g, 'x', 'p', NULL FROM generate_series(101, 120) g;
+ALTER TABLE sh_x INHERIT sh;
+SELECT * FROM spanning_assert('partial: INHERIT a divergent column order', 'sh_g');
+INSERT INTO sh_c VALUES (101, 'c', 'p', NULL);   -- dup against the joined leaf
+SELECT * FROM spanning_assert('partial: after that duplicate', 'sh_g');
+ALTER TABLE sh_x NO INHERIT sh;
+SELECT * FROM spanning_assert('partial: NO INHERIT', 'sh_g');
+DROP INDEX sh_g;
+
+-- INCLUDE payload: non-key attributes sit after the discriminator.
+-- Reset the rows first: the sections above deliberately added extra rows
+-- sharing id 1, which a unique index on (id) alone would rightly reject.
+TRUNCATE sh_a;
+TRUNCATE sh_c;
+INSERT INTO sh_a SELECT g, 'a', 'p', NULL FROM generate_series(1, 20) g;
+INSERT INTO sh_c SELECT g, 'c', 'p', NULL FROM generate_series(21, 40) g;
+CREATE UNIQUE INDEX sh_g ON sh (id) INCLUDE (pay) GLOBAL;
+SELECT * FROM spanning_assert('include: populated', 'sh_g');
+REINDEX INDEX sh_g;
+SELECT * FROM spanning_assert('include: REINDEX', 'sh_g');
+ALTER TABLE sh ADD COLUMN w int DEFAULT random();
+SELECT * FROM spanning_assert('include: ADD COLUMN rewrite', 'sh_g');
+INSERT INTO sh_c VALUES (1, 'c', 'other', NULL);  -- dup: payload is not part of the key
+SELECT * FROM spanning_assert('include: after a rejected duplicate', 'sh_g');
+
+DROP TABLE sh_x;
+DROP TABLE sh_c, sh_a, sh CASCADE;
 DROP TABLE dvi2;
 DROP TABLE dvi CASCADE;
 DROP TABLE iv_x;
