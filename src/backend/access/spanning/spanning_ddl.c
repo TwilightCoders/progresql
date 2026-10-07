@@ -209,6 +209,7 @@ static List *spanning_pending_retire = NIL;
 static bool spanning_retire_cb_registered = false;
 
 static void spanning_retire_entries(Oid indexOid, int32 partseq);
+static void spanning_backfill_into_ancestors(Relation attachrel, List *leafoids);
 
 /*
  * XACT callback: mark queued entries LP_DEAD at pre-commit; discard on abort.
@@ -719,9 +720,7 @@ spanning_backfill_leaf(Relation idxRel, IndexInfo *idxInfo,
 void
 progresql_backfill_spanning_indexes_for_attached_partition(Relation attachrel)
 {
-	List	   *ancestors;
 	List	   *leafoids;
-	ListCell   *lc;
 
 	/*
 	 * The attaching relation may be a single leaf (a declarative partition or an
@@ -730,6 +729,33 @@ progresql_backfill_spanning_indexes_for_attached_partition(Relation attachrel)
 	 * registered (partseq) and backfilled into the ancestor spanning indexes.
 	 */
 	leafoids = find_all_inheritors(RelationGetRelid(attachrel), ShareLock, NULL);
+
+	spanning_backfill_into_ancestors(attachrel, leafoids);
+
+	list_free(leafoids);
+}
+
+/*
+ * spanning_backfill_into_ancestors
+ *
+ * Insert entries for every relation in leafoids into each spanning index on an
+ * ancestor of attachrel.
+ *
+ * The caller chooses the scope, and the two callers need different ones.  A join
+ * (ATTACH / INHERIT) grafts in a whole subtree, none of which is registered yet,
+ * so it passes the subtree.  A table rewrite relocated the tuples of exactly ONE
+ * relation and must pass only that one: its descendants were not rewritten, their
+ * entries still point at live TIDs, and re-inserting them is not a no-op -- the
+ * backfill probes with UNIQUE_CHECK_YES, and because the descendant keeps its
+ * partseq (get-or-allocate finds the existing map row) the probe meets the
+ * identical entry it is about to write and raises a spurious "duplicate key"
+ * on a key that is in fact unique.
+ */
+static void
+spanning_backfill_into_ancestors(Relation attachrel, List *leafoids)
+{
+	List	   *ancestors;
+	ListCell   *lc;
 
 	/*
 	 * Spanning roots above the attaching relation -- declarative partition roots
@@ -823,7 +849,6 @@ progresql_backfill_spanning_indexes_for_attached_partition(Relation attachrel)
 	}
 
 	list_free(ancestors);
-	list_free(leafoids);
 }
 
 /*
@@ -880,7 +905,18 @@ progresql_rebuild_spanning_for_rewritten_partition(Oid relid)
 		 */
 		progresql_clean_spanning_indexes_for_partition(rel, true);
 		CommandCounterIncrement();	/* make the map delete visible to the backfill */
-		progresql_backfill_spanning_indexes_for_attached_partition(rel);
+
+		/*
+		 * Only THIS relation was rewritten, so only its entries were retired
+		 * above and only its entries may be re-inserted.  Passing the subtree
+		 * here (as the join path does) made every rewrite of a relation with
+		 * descendants fail: the descendants keep their partseq, so re-inserting
+		 * their unchanged entries collides with itself and raises a spurious
+		 * duplicate-key error.  VACUUM FULL, CLUSTER and a rewriting ALTER TABLE
+		 * were all unusable on a multi-level tree because of it.
+		 */
+		spanning_backfill_into_ancestors(rel,
+										 list_make1_oid(RelationGetRelid(rel)));
 	}
 
 	table_close(rel, AccessShareLock);
