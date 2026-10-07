@@ -264,6 +264,11 @@ partition tree (`tablecmds.c`, `index.c`, `heap.c`):
   partition. Like CREATE and ATTACH, it scans each leaf the way a stock index
   build scans its table and holds `ShareLock` on every leaf until commit, since
   locking the root alone would leave the leaves writable.
+- **One persistence per hierarchy.** A spanning index describes rows in every
+  table it covers, so it and all of them must be logged or unlogged together.
+  `SET LOGGED`/`UNLOGGED` on a covered table is refused, as is joining a table of
+  the opposite persistence; a mismatch is unsound in either direction, because
+  crash recovery truncates the unlogged side and leaves the logged side intact.
 - **A rewriting `ALTER TABLE` is refused** while the table carries a spanning
   index. The rewrite rebuilds each index from the relation it rewrote, and a
   spanning index's entries come from the leaves, so nothing would repopulate it.

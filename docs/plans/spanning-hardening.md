@@ -12,7 +12,7 @@ monitoring layer actively trying to verify itself. Then two deliberate sweeps of
 the same ground — auditing for the predicate in section 2, and walking the
 command surface asking what each command does to a spanning index.
 
-Thirteen defects have come out of it, and **all but one were silent — no error,
+Fourteen defects have come out of it, and **all but one were silent — no error,
 no slowdown, no log line.** That is the finding worth carrying forward, more than
 any individual bug. The exception is 3.8, which failed loudly in both its forms:
 a bare I/O error, or a backend abort, depending on the column's target type. It
@@ -37,6 +37,7 @@ specific reason it cannot surface:
 | `REINDEX ... CONCURRENTLY` **removing the spanning marker** | the index stops being spanning, so every check verifies it the ordinary way and passes — including `heapallindexed` |
 | The missing-leaf detector gated on **`reltuples`** | a stale estimate reads as "nothing to report"; the check returns clean |
 | A rewriting `ALTER TABLE` **leaving the index unbuilt** | this one does *not* hide (3.8) — but the first fix for it would have, by swallowing the error and leaving the index empty and `indisvalid` |
+| An **unlogged** index over **logged** leaves | the command succeeds and nothing is wrong *yet*; a crash, arbitrarily later, truncates the index and leaves every catalog field looking correct |
 
 The practical consequence: **a hardening program for this feature cannot be built
 out of symptom detection.** There is no symptom. It has to assert invariants
@@ -265,7 +266,45 @@ cluster down. The lasting value is the rejected fix: it is the clearest availabl
 demonstration that on this feature a repair must be checked for whether it
 silences the symptom rather than removing the cause.
 
-### 3.9 `idx_scan = 0` is by design and must be documented where operators look
+### 3.9 `SET UNLOGGED` split the index's persistence from its rows' — **FIXED**
+
+A spanning index describes rows in every table of its hierarchy, so the index and
+everything it covers must share one persistence. Stock never has to state that
+invariant: an ordinary index describes only its own table and changes persistence
+with it. `SET LOGGED` / `UNLOGGED` does not recurse through inheritance, so
+changing one member left the two disagreeing — and both directions are unsound.
+
+- **Unlogged index over logged leaves.** Crash recovery truncates the index while
+  every leaf keeps its rows. Measured: 60 rows in the leaves, **0 entries**, the
+  `pg_index_partition` map and the spanning marker both intact, `indisvalid`
+  true, and a duplicate across two children accepted. Nothing in the catalog
+  looks wrong.
+- **Logged index over unlogged leaves.** Recovery truncates the leaf and the
+  index keeps entries for rows that no longer exist, so a key that is gone still
+  collides.
+
+Three routes reached it: `SET UNLOGGED` on the root, `SET UNLOGGED` on a leaf,
+and `INHERIT`-ing a relation of the other persistence. A declarative root cannot
+— stock already refuses to make a partitioned table unlogged — so this is section
+2's theme once more: the invariant exists upstream for partitioning and was never
+written for inheritance.
+
+Fixed by enforcing the invariant at both ways in. `ATPrepChangePersistence`
+covers the two `SET LOGGED`/`UNLOGGED` routes, beside stock's foreign-key check,
+which is there for the same reason; the backfill that every join funnels through
+(`progresql_backfill_spanning_indexes_for_attached_partition`) covers `INHERIT`
+and `CREATE TABLE ... INHERITS`. Two things stay allowed, and both are checked by
+the tests: a hierarchy of one may change persistence, since index and table move
+together and nothing else is covered; and a plain inheritance tree with no
+spanning index may still mix persistence freely, which is stock behaviour.
+
+**Cost:** none realised, and it needs a crash to bite, but `SET UNLOGGED` is an
+ordinary thing to do to a bulk-load table. Note which check caught it:
+`heapallindexed` reported `heap tuple (0,1) from table "pz_a" lacks matching
+index tuple` — 3.1's work doing exactly its job, on the one finding here whose
+damage arrives long after the command that caused it.
+
+### 3.10 `idx_scan = 0` is by design and must be documented where operators look
 
 `plancat.c` skips spanning indexes outright: rows live in the leaves, the root has
 no storage, and the appended discriminator makes the key shape useless for
@@ -276,7 +315,7 @@ in read performance and *everything* in enforcement — so no query ever gets
 slower to warn you. Second, an operator reading "unused index, 0 scans" on a
 monitoring dashboard would draw exactly the wrong conclusion and might drop it.
 
-### 3.10 The self-heal pathology — a warning owed to consumers
+### 3.11 The self-heal pathology — a warning owed to consumers
 
 A monitoring layer paired `bt_index_check` with automatic `REINDEX` of anything
 it called corrupt. `REINDEX` rebuilt the index empty; `bt_index_check` returns
@@ -289,7 +328,7 @@ consumer pairing detect-with-auto-repair against this fork can reproduce it.
 **Do not auto-repair a spanning index on the basis of a structural check.** Until
 3.1 lands, verification and repair must not be wired to each other.
 
-### 3.11 Non-recursive row counts against an inheritance tree
+### 3.12 Non-recursive row counts against an inheritance tree
 
 Two independent consumers each counted a root's depth-1 children and missed a
 deep child holding most of the volume — one reported 1,105,275 rows against a real
@@ -309,8 +348,8 @@ individual bugs:
 1. ~~**Make `heapallindexed` work for spanning indexes** (3.1).~~ **Done in
    0.2.9** — the traversal was indeed already solved by `spanning_backfill_leaf`;
    the fingerprint pass now walks the same leaf set and probes instead of
-   inserting. This retires 3.10 as a hazard (a structural check is no longer the
-   only check available) and gives 3.11 a supported answer.
+   inserting. This retires 3.11 as a hazard (a structural check is no longer the
+   only check available) and gives 3.12 a supported answer.
 2. **An invariant assertion suite** rather than symptom detection, per section 1 —
    entries vs recursive rows, clone counts across `INHERIT`/`NO INHERIT`, entry
    count stable across rebuild, **and the spanning marker still set**. These are
@@ -318,18 +357,23 @@ individual bugs:
    the argument for the suite: it is the one finding that the best available
    check certified as healthy.
 3. ~~**The `NO INHERIT` counterpart** (3.4).~~ **Done in 0.2.9.**
-4. **Operator-facing documentation** of 3.9 and 3.10, where someone reading a
+4. **Operator-facing documentation** of 3.10 and 3.11, where someone reading a
    dashboard will meet it.
 5. **Finish the command-surface sweep.** 3.6 came from asking of each command
    what it does to a spanning index. Covered so far: `REINDEX` (all forms),
    `CREATE INDEX`, `DROP INDEX` (incl. `CONCURRENTLY`), `CLUSTER`, `VACUUM FULL`
    on root and leaf, `TRUNCATE`, `DETACH` (incl. `CONCURRENTLY`), `NO INHERIT`,
    `ATTACH`, `INHERIT`, `DROP TABLE`, `ALTER COLUMN TYPE` (3.8), `ADD`/`DROP`/
-   `RENAME COLUMN`, `ALTER INDEX RENAME`, `SET TABLESPACE`. Still unexamined:
-   `ALTER TABLE ... SET ACCESS METHOD` and anything else that sets
-   `tab->rewrite` by another route (3.8's refusal covers them, but only the
-   `ALTER COLUMN TYPE` route has been exercised), `ALTER INDEX ... ATTACH
-   PARTITION`, `pg_upgrade`, and `pg_restore --section` ordering.
+   `RENAME COLUMN`, `ALTER INDEX RENAME`, `SET TABLESPACE`, `SET ACCESS METHOD`,
+   `SET LOGGED`/`UNLOGGED` (3.9), `ADD COLUMN` with a volatile default,
+   `ALTER INDEX ... ATTACH PARTITION` (stock refuses it on an index).
+   Two notes from that pass: a rewrite that does *not* re-create the index is
+   safe, because `reindex_relation` repopulates a spanning index correctly —
+   `SET UNLOGGED` and `SET ACCESS METHOD` go that way, `ALTER COLUMN TYPE` does
+   not. And an entry count of twice the row count after a rewrite is **not** a
+   defect: it is live entries plus the retired `LP_DEAD` ones, and it stays put
+   across repeated rewrites rather than growing. Still unexamined: `pg_upgrade`
+   and `pg_restore --section` ordering.
 
 ## 5. The durable lesson
 

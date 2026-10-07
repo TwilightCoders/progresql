@@ -36,6 +36,27 @@ Newest first.
   A declarative root was never affected: stock's own refusals cover it. Both
   defects were the inheritance half of a rule applied only to partitioning.
 
+- **A spanning index can no longer be separated from its rows' persistence.** A
+  `GLOBAL` index describes rows in every table of its hierarchy, so it and all of
+  them must be logged or unlogged together. Stock never states that invariant
+  because an ordinary index describes only its own table and changes persistence
+  with it; `SET LOGGED` / `UNLOGGED` does not recurse through inheritance, so
+  changing one member left the two disagreeing. An unlogged index over logged
+  leaves is truncated by crash recovery while the leaves keep every row — the
+  index comes back **empty**, with its `pg_index_partition` map and spanning
+  marker intact and `indisvalid` set, so nothing looks wrong and cross-table
+  uniqueness is silently unenforced. A logged index over unlogged leaves keeps
+  entries for rows recovery discarded, so a key that no longer exists still
+  collides.
+
+  Both ways in are now refused: `SET LOGGED`/`UNLOGGED` on a table a spanning
+  index covers (or on the root carrying one, when it covers others), and joining
+  a table of the opposite persistence via `INHERIT` or `CREATE TABLE ...
+  INHERITS`. A hierarchy of one still changes freely — index and table move
+  together — and a plain inheritance tree with no `GLOBAL` index still mixes
+  persistence as before. A declarative root was never exposed: stock already
+  refuses to make a partitioned table unlogged.
+
 - **A rewriting `ALTER TABLE` no longer corrupts or crashes on a spanning
   index.** A rewriting `ALTER TABLE` drops each index, re-creates it with the
   build skipped, rewrites the heap, and lets the rewrite rebuild the index from
