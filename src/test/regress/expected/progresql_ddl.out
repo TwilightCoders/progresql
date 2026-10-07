@@ -537,3 +537,110 @@ INSERT INTO cf (id, t, n, c) VALUES (1, 'b', 2, 'q');   -- must fail on cf_incl
 ERROR:  duplicate key value violates unique constraint "cf_incl"
 DETAIL:  Key (id)=(1) already exists.
 DROP TABLE cf_child, cf CASCADE;
+-- ------------------------------------------- persistence across the hierarchy
+-- A spanning index describes rows in every table of its hierarchy, so the index
+-- and everything it covers must share one persistence.  Stock gets this free for
+-- ordinary indexes (an index describes only its own table and moves with it) and
+-- enforces the same shape for foreign keys.  SET LOGGED/UNLOGGED does not
+-- recurse through inheritance, so without a check it leaves the two disagreeing,
+-- and both directions are unsound: an unlogged index over logged leaves is
+-- truncated by crash recovery while the leaves keep every row -- the index comes
+-- back EMPTY with its partseq map and marker intact, so nothing looks wrong and
+-- cross-child uniqueness is silently unenforced; a logged index over unlogged
+-- leaves keeps entries for rows recovery threw away, so a key that is gone still
+-- collides.  A declarative root cannot reach either state -- stock refuses to
+-- make a partitioned table unlogged -- so this is the inheritance counterpart.
+CREATE TABLE pz (id int NOT NULL, k int);
+CREATE TABLE pz_a () INHERITS (pz);
+CREATE TABLE pz_b () INHERITS (pz_a);
+CREATE UNIQUE INDEX pz_g ON pz (id) GLOBAL;
+ALTER TABLE pz SET UNLOGGED;             -- refused: the root carries the index
+ERROR:  cannot change logged status of table "pz" because its spanning (GLOBAL) index covers other tables
+DETAIL:  A spanning index and every table it covers must have the same persistence.
+HINT:  Drop the spanning index, change every table in the hierarchy, then recreate the index.
+ALTER TABLE pz_a SET UNLOGGED;           -- refused: covered leaf
+ERROR:  cannot change logged status of table "pz_a" because a spanning (GLOBAL) index on "pz" covers it
+DETAIL:  A spanning index and every table it covers must have the same persistence.
+HINT:  Drop the spanning index, change every table in the hierarchy, then recreate the index.
+ALTER TABLE pz_b SET UNLOGGED;           -- refused: covered grandchild
+ERROR:  cannot change logged status of table "pz_b" because a spanning (GLOBAL) index on "pz" covers it
+DETAIL:  A spanning index and every table it covers must have the same persistence.
+HINT:  Drop the spanning index, change every table in the hierarchy, then recreate the index.
+SELECT relname, relpersistence FROM pg_class
+ WHERE relname IN ('pz', 'pz_a', 'pz_b', 'pz_g') ORDER BY relname;
+ relname | relpersistence 
+---------+----------------
+ pz      | p
+ pz_a    | p
+ pz_b    | p
+ pz_g    | p
+(4 rows)
+
+-- a spanning root with no other member: index and table move together, so there
+-- is nothing to disagree with
+CREATE TABLE pz1 (id int NOT NULL);
+CREATE UNIQUE INDEX pz1_g ON pz1 (id) GLOBAL;
+ALTER TABLE pz1 SET UNLOGGED;
+SELECT relname, relpersistence FROM pg_class
+ WHERE relname IN ('pz1', 'pz1_g') ORDER BY relname;
+ relname | relpersistence 
+---------+----------------
+ pz1     | u
+ pz1_g   | u
+(2 rows)
+
+-- and an inheritance tree with no spanning index keeps stock behaviour
+CREATE TABLE pn (id int NOT NULL);
+CREATE TABLE pn_a () INHERITS (pn);
+CREATE UNIQUE INDEX pn_i ON pn (id);
+ALTER TABLE pn_a SET UNLOGGED;
+ALTER TABLE pn SET UNLOGGED;
+SELECT relname, relpersistence FROM pg_class
+ WHERE relname IN ('pn', 'pn_a') ORDER BY relname;
+ relname | relpersistence 
+---------+----------------
+ pn      | u
+ pn_a    | u
+(2 rows)
+
+-- joining is the other way into the same mismatch, so it is refused too
+CREATE UNLOGGED TABLE pu (id int NOT NULL);
+CREATE UNIQUE INDEX pu_g ON pu (id) GLOBAL;
+CREATE TABLE pu_p (id int NOT NULL);
+ALTER TABLE pu_p INHERIT pu;             -- refused: logged leaf, unlogged index
+ERROR:  cannot add table "pu_p" to the hierarchy of "pu" because their persistence differs
+DETAIL:  Spanning (GLOBAL) index "pu_g" covers every table in the hierarchy, and it and they must have the same persistence.
+CREATE TABLE pl (id int NOT NULL);
+CREATE UNIQUE INDEX pl_g ON pl (id) GLOBAL;
+CREATE UNLOGGED TABLE pl_u () INHERITS (pl);   -- refused, at CREATE TABLE
+ERROR:  cannot add table "pl_u" to the hierarchy of "pl" because their persistence differs
+DETAIL:  Spanning (GLOBAL) index "pl_g" covers every table in the hierarchy, and it and they must have the same persistence.
+-- matching persistence still joins, and is registered
+CREATE UNLOGGED TABLE pu_u () INHERITS (pu);
+CREATE TABLE pl_p () INHERITS (pl);
+SELECT (SELECT count(*) FROM pg_index_partition
+         WHERE indpartidxid = 'pu_g'::regclass) AS pu_map,
+       (SELECT count(*) FROM pg_index_partition
+         WHERE indpartidxid = 'pl_g'::regclass) AS pl_map;
+ pu_map | pl_map 
+--------+--------
+      2 |      2
+(1 row)
+
+-- and a plain hierarchy still mixes persistence freely, as stock allows
+CREATE TABLE pm (id int NOT NULL);
+CREATE UNLOGGED TABLE pm_u () INHERITS (pm);
+SELECT relname, relpersistence FROM pg_class
+ WHERE relname IN ('pm', 'pm_u') ORDER BY relname;
+ relname | relpersistence 
+---------+----------------
+ pm      | p
+ pm_u    | u
+(2 rows)
+
+DROP TABLE pm_u, pm CASCADE;
+DROP TABLE pl_p, pl CASCADE;
+DROP TABLE pu_u, pu_p, pu CASCADE;
+DROP TABLE pn_a, pn CASCADE;
+DROP TABLE pz1 CASCADE;
+DROP TABLE pz_b, pz_a, pz CASCADE;

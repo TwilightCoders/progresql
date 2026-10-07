@@ -764,6 +764,34 @@ progresql_backfill_spanning_indexes_for_attached_partition(Relation attachrel)
 				continue;
 			}
 
+			/*
+			 * A spanning index describes rows in every relation it covers, so
+			 * the index and all of them must share one persistence -- the
+			 * invariant ATPrepChangePersistence keeps for SET LOGGED/UNLOGGED.
+			 * Joining is the other way in: grafting a relation of the opposite
+			 * persistence under this root reaches the same unsound state, where
+			 * crash recovery truncates one side and leaves the other intact.
+			 * The index's persistence is the root's.
+			 */
+			foreach(ll, leafoids)
+			{
+				Oid			leafOid = lfirst_oid(ll);
+				Relation	leafRel = table_open(leafOid, NoLock);
+				char		leafpersist = leafRel->rd_rel->relpersistence;
+				char		*leafname = pstrdup(RelationGetRelationName(leafRel));
+
+				table_close(leafRel, NoLock);
+
+				if (leafpersist != parentRel->rd_rel->relpersistence)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("cannot add table \"%s\" to the hierarchy of \"%s\" because their persistence differs",
+									leafname, RelationGetRelationName(parentRel)),
+							 errdetail("Spanning (GLOBAL) index \"%s\" covers every table in the hierarchy, and it and they must have the same persistence.",
+									   RelationGetRelationName(idxRel))));
+				pfree(leafname);
+			}
+
 			idxInfo = BuildIndexInfo(idxRel);
 			/* key attnums and predicate are root-relative; remapped per leaf */
 			memcpy(rootKeyAtts, idxInfo->ii_IndexAttrNumbers,

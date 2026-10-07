@@ -601,6 +601,7 @@ static void CloneForeignKeyConstraints(List **wqueue, Relation parentRel,
 static void CloneFkReferenced(Relation parentRel, Relation partitionRel);
 static void progresql_clone_referenced_fks_to_child(Relation childRel);
 static void progresql_remove_referenced_fks_from_child(Relation childRel);
+static void progresql_check_spanning_persistence(Relation rel);
 static void CloneFkReferencing(List **wqueue, Relation parentRel,
 							   Relation partRel);
 static void createForeignKeyCheckTriggers(Oid myRelOid, Oid refRelOid,
@@ -19189,6 +19190,99 @@ ATExecSetCompression(Relation rel,
 
 
 /*
+ * progresql_check_spanning_persistence
+ *
+ * A spanning (GLOBAL) index describes rows in every relation of its hierarchy,
+ * not only the relation it lives on, so the index and everything it covers must
+ * share one persistence.  Stock keeps the analogous invariant for foreign keys
+ * (a permanent table may not reference an unlogged one) and gets the index case
+ * for free, because an ordinary index only ever describes its own table and
+ * changes persistence with it.
+ *
+ * SET LOGGED / UNLOGGED does not recurse through an inheritance hierarchy, so
+ * changing one member leaves the index and the rows it covers disagreeing, and
+ * the result is unsound in whichever direction the mismatch runs:
+ *
+ *   unlogged index over logged leaves -- crash recovery truncates the index
+ *   while every leaf keeps its rows.  The index comes back EMPTY with its
+ *   partseq map and spanning marker intact, so nothing looks wrong, and
+ *   cross-partition uniqueness is silently unenforced.  (Measured: 60 rows,
+ *   0 entries, a duplicate across two children accepted.)
+ *
+ *   logged index over unlogged leaves -- recovery truncates the leaf and the
+ *   index keeps entries for rows that no longer exist, so a key that is gone
+ *   still collides.
+ *
+ * A declarative root cannot reach either state: stock already refuses to make a
+ * partitioned table unlogged.  This is the inheritance counterpart.
+ *
+ * Refuse the change.  A hierarchy really does need one persistence throughout,
+ * which means dropping the spanning index, changing every member, and
+ * recreating it.
+ */
+static void
+progresql_check_spanning_persistence(Relation rel)
+{
+	Oid			relid = RelationGetRelid(rel);
+	List	   *ancestors;
+
+	/*
+	 * A leaf beneath a spanning root: only this relation would move, so its
+	 * rows would end up described by an index of a different persistence.
+	 *
+	 * progresql_spanning_ancestors returns every inheritance ancestor, not
+	 * only the ones carrying a spanning index, so filter -- as its other
+	 * callers do.  Without the filter this refuses SET UNLOGGED on any
+	 * inheritance child, spanning index or not, which is stock behaviour that
+	 * must keep working.
+	 */
+	ancestors = progresql_spanning_ancestors(relid);
+	foreach_oid(ancestorOid, ancestors)
+	{
+		Relation	ancestorRel = try_table_open(ancestorOid, AccessShareLock);
+		bool		spanning;
+
+		if (ancestorRel == NULL)
+			continue;			/* dropped concurrently; not our problem */
+
+		spanning = RelationHasSpanningIndex(ancestorRel);
+		table_close(ancestorRel, AccessShareLock);
+
+		if (spanning)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot change logged status of table \"%s\" because a spanning (GLOBAL) index on \"%s\" covers it",
+							RelationGetRelationName(rel), get_rel_name(ancestorOid)),
+					 errdetail("A spanning index and every table it covers must have the same persistence."),
+					 errhint("Drop the spanning index, change every table in the hierarchy, then recreate the index."),
+					 errtable(rel)));
+	}
+	list_free(ancestors);
+
+	/*
+	 * The root carrying the index: the index moves with it, so every other
+	 * relation in the hierarchy would be left behind.  A hierarchy of one is
+	 * fine -- index and table move together and nothing else is covered.
+	 */
+	if (RelationHasSpanningIndex(rel))
+	{
+		List	   *members = find_all_inheritors(relid, AccessShareLock, NULL);
+		bool		coversOthers = list_length(members) > 1;
+
+		list_free(members);
+
+		if (coversOthers)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot change logged status of table \"%s\" because its spanning (GLOBAL) index covers other tables",
+							RelationGetRelationName(rel)),
+					 errdetail("A spanning index and every table it covers must have the same persistence."),
+					 errhint("Drop the spanning index, change every table in the hierarchy, then recreate the index."),
+					 errtable(rel)));
+	}
+}
+
+/*
  * Preparation phase for SET LOGGED/UNLOGGED
  *
  * This verifies that we're not trying to change a temp table.  Also,
@@ -19240,6 +19334,13 @@ ATPrepChangePersistence(AlteredTableInfo *tab, Relation rel, bool toLogged)
 				 errmsg("cannot change table \"%s\" to unlogged because it is part of a publication",
 						RelationGetRelationName(rel)),
 				 errdetail("Unlogged relations cannot be replicated.")));
+
+	/*
+	 * ProgreSQL: preserve the invariant that a spanning (GLOBAL) index and
+	 * every relation it covers share one persistence.  Same reason as the
+	 * foreign-key invariant checked just below.
+	 */
+	progresql_check_spanning_persistence(rel);
 
 	/*
 	 * Check existing foreign key constraints to preserve the invariant that
