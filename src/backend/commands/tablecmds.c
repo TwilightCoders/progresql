@@ -9730,6 +9730,38 @@ ATExecAddIndex(AlteredTableInfo *tab, Relation rel,
 	/* suppress notices when rebuilding existing index */
 	quiet = is_rebuild;
 
+	/*
+	 * ProgreSQL: a rewriting ALTER TABLE cannot re-create a spanning (GLOBAL)
+	 * index.  The sequence it relies on is drop the index, re-create it with
+	 * the build skipped, rewrite the heap in phase 3, and let the rewrite
+	 * rebuild the index from the relation it rewrote.  A spanning index's
+	 * entries do not come from that relation -- they come from every leaf
+	 * beneath the root -- and no step after the rewrite repopulates one, so the
+	 * command would complete leaving an EMPTY spanning index, marked valid,
+	 * with its partseq map gone and cross-partition uniqueness silently
+	 * unenforced.  Reaching the leaves earlier is not available either: the
+	 * per-leaf rebuild that finish_heap_swap runs fires while this index still
+	 * has no storage, and it is what reported "could not read blocks 0..0" --
+	 * or, when the retyped column is a spanning key, read pre-rewrite tuples
+	 * against the new descriptor and aborted the backend.
+	 *
+	 * Refuse it, as the fork already refuses the other operations it cannot
+	 * perform on a spanning index.
+	 *
+	 * A valid oldNumber is the case that IS supported and is deliberately let
+	 * through: TryReuseIndex established that the type change is binary-
+	 * coercible and the existing index contents carry over verbatim.  That is
+	 * what keeps an ordinary non-key column's type changeable on a spanning
+	 * tree.
+	 */
+	if (stmt->isglobal && skip_build && !RelFileNumberIsValid(stmt->oldNumber))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot rewrite table \"%s\" while it has a spanning (GLOBAL) index",
+						RelationGetRelationName(rel)),
+				 errdetail("A spanning index covers every table in the hierarchy, so a rewrite of one of them cannot rebuild it."),
+				 errhint("Drop the spanning index, make the change, then recreate the index.")));
+
 	address = DefineIndex(RelationGetRelid(rel),
 						  stmt,
 						  InvalidOid,	/* no predefined OID */

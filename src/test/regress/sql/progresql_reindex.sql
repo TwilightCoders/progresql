@@ -193,3 +193,43 @@ SELECT b.relname, b.relfilenode <> c.relfilenode AS rebuilt
 INSERT INTO cc_b VALUES (1, 2);                  -- dup: enforcement intact
 SELECT count(*) AS rows FROM cc;
 DROP TABLE cc_a, cc_b, cc CASCADE;
+
+-- ------------------------------------------- a rewriting ALTER TABLE is refused
+-- A rewriting ALTER TABLE drops the index, re-creates it with the build
+-- skipped, rewrites the heap, and lets the rewrite rebuild the index from the
+-- relation it rewrote.  A spanning index's entries come from the leaves
+-- instead, and no step after the rewrite repopulates one.  What that produced
+-- was a failure in the per-leaf rebuild finish_heap_swap runs, which fires
+-- while the re-created index still has no storage: `could not read blocks
+-- 0..0` for a target type with the same storage layout, and an abort of the
+-- backend in slot_deform_heap_tuple for one with a different layout, reading
+-- pre-rewrite tuples against the new descriptor.  Refusing is deliberate --
+-- teaching the rebuild to skip an unbuilt index makes the command succeed and
+-- leaves the index empty and valid, which is worse.
+CREATE TABLE cr (id int NOT NULL, k int, v text);
+CREATE TABLE cr_a () INHERITS (cr);
+CREATE TABLE cr_b () INHERITS (cr);
+INSERT INTO cr_a SELECT g, 1, g::text FROM generate_series(1, 20) g;
+INSERT INTO cr_b SELECT g, 2, g::text FROM generate_series(21, 40) g;
+CREATE UNIQUE INDEX cr_g ON cr (id) GLOBAL;
+ALTER TABLE cr ALTER COLUMN id TYPE bigint;      -- refused: spanning key
+ALTER TABLE cr ALTER COLUMN id TYPE numeric;     -- refused (used to abort)
+-- a binary-coercible change keeps the index's contents verbatim, so it is
+-- supported and must still work
+ALTER TABLE cr ALTER COLUMN v TYPE varchar(40);
+-- and so must a change to a column the index does not cover
+ALTER TABLE cr ALTER COLUMN k TYPE bigint;
+SELECT pg_index_is_global('cr_g'::regclass) AS still_global,
+       (SELECT count(*) FROM pg_index_partition
+         WHERE indpartidxid = 'cr_g'::regclass) AS map_rows;
+INSERT INTO cr_b VALUES (1, 2, 'd');             -- dup: enforcement intact
+SELECT count(*) AS rows FROM cr;
+-- the declarative root behaves the same way
+CREATE TABLE cd (id int NOT NULL, k int, PRIMARY KEY (id) GLOBAL)
+    PARTITION BY LIST (k);
+CREATE TABLE cd0 PARTITION OF cd FOR VALUES IN (1);
+INSERT INTO cd SELECT g, 1 FROM generate_series(1, 20) g;
+ALTER TABLE cd ALTER COLUMN id TYPE bigint;      -- refused
+SELECT count(*) AS rows FROM cd;
+DROP TABLE cd CASCADE;
+DROP TABLE cr_a, cr_b, cr CASCADE;

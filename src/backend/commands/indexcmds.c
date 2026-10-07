@@ -1440,17 +1440,30 @@ DefineIndex(Oid tableId,
 	 * partitions so that uniqueness enforcement works immediately (e.g.
 	 * ALTER TABLE ADD CONSTRAINT on a non-empty table).
 	 *
-	 * Exception: in binary-upgrade mode the index build is skipped entirely
-	 * (INDEX_CREATE_SKIP_BUILD above) because the spanning index's physical
-	 * file is transferred verbatim from the old cluster by pg_upgrade; running
-	 * the build here would only construct an empty index over the not-yet-
-	 * transferred partitions and (worse) re-allocate partseq values in
-	 * partition-descriptor order, which need not match the partseq discriminators
-	 * baked into the transferred index entries.  pg_dump --binary-upgrade
-	 * instead restores the exact pg_index_partition mapping, so we must not
-	 * touch it here.
+	 * Two cases must NOT be populated here.
+	 *
+	 * skip_build: the caller has told us something else owns the contents.
+	 * ALTER TABLE sets it when TryReuseIndex has handed us the OLD index's
+	 * relfilenumber because the type change is binary-coercible -- those
+	 * contents are already correct and complete, so backfilling them again
+	 * duplicates every entry (measured: 120 entries for 60 rows).  It also sets
+	 * it when the table is being rewritten in phase 3; ATExecAddIndex refuses
+	 * that case for a spanning index before reaching here, because nothing
+	 * after the rewrite would repopulate one, so this guard is only depth for
+	 * it.  Either way the right amount of work here is none.
+	 *
+	 * IsBinaryUpgrade: the spanning index's physical file is transferred
+	 * verbatim from the old cluster by pg_upgrade.  Populating it here would
+	 * build over the not-yet-transferred partitions and (worse) re-allocate
+	 * partseq values in partition-descriptor order, which need not match the
+	 * discriminators baked into the transferred entries.  pg_dump
+	 * --binary-upgrade restores the exact pg_index_partition mapping instead.
+	 * This is a separate condition, not a special case of skip_build: that
+	 * restore arrives as an ordinary ALTER TABLE ... ADD CONSTRAINT with
+	 * skip_build false.
 	 */
-	if (progresql_bypass && OidIsValid(indexRelationId) && !IsBinaryUpgrade)
+	if (progresql_bypass && OidIsValid(indexRelationId) && !IsBinaryUpgrade &&
+		!skip_build)
 		(void) BuildSpanningIndexFromPartitions(rel, indexRelationId, false);
 
 	if (partitioned && !progresql_bypass)
