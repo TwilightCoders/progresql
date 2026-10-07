@@ -201,12 +201,28 @@ install/bin/psql -d postgres   # then paste the demo above
 (`--enable-cassert` is for development; drop it for a release build. There's also
 a `build.sh` wrapper at the repo root.)
 
-Run the feature's regression suites:
+Run the feature's regression suites. All seven, with the counts a green run
+reports — each covers paths the others do not reach, so a partial run is not a
+green gate:
 
 ```sh
-make -C src/test/regress check    # 243/243, includes the `progresql*` suites
-make -C src/test/isolation check  # 122/122, includes the spanning-* specs
+export PERL5LIB=$HOME/perl5/lib/perl5          # the TAP suites need it
+
+make -C src/test/regress check \
+     EXTRA_INSTALL="contrib/pageinspect contrib/amcheck"   # 247, the progresql* suites
+make -C src/test/isolation check                           # 124, the spanning-* specs
+make -C contrib/amcheck check                              # 4 + 298 TAP
+make -C src/test/subscription check \
+     PROVE_TESTS='t/03[123]_spanning*.pl'                  # 16, logical replication
+make -C src/test/recovery check \
+     PROVE_TESTS='t/0[45][90]_spanning*.pl'                # 27, crash and WAL
+make -C src/bin/pg_dump check    PROVE_TESTS='t/006_*.pl'  # 19, dump/restore shape
+make -C src/bin/pg_upgrade check PROVE_TESTS='t/007_*.pl'  # 14, binary upgrade
 ```
+
+Run them **one at a time**: they share `tmp_install`, so two in parallel — or a
+rebuild while one is running — corrupts it and produces failures that have
+nothing to do with the code.
 
 ---
 

@@ -366,14 +366,25 @@ individual bugs:
    `ATTACH`, `INHERIT`, `DROP TABLE`, `ALTER COLUMN TYPE` (3.8), `ADD`/`DROP`/
    `RENAME COLUMN`, `ALTER INDEX RENAME`, `SET TABLESPACE`, `SET ACCESS METHOD`,
    `SET LOGGED`/`UNLOGGED` (3.9), `ADD COLUMN` with a volatile default,
-   `ALTER INDEX ... ATTACH PARTITION` (stock refuses it on an index).
-   Two notes from that pass: a rewrite that does *not* re-create the index is
-   safe, because `reindex_relation` repopulates a spanning index correctly —
-   `SET UNLOGGED` and `SET ACCESS METHOD` go that way, `ALTER COLUMN TYPE` does
-   not. And an entry count of twice the row count after a rewrite is **not** a
-   defect: it is live entries plus the retired `LP_DEAD` ones, and it stays put
-   across repeated rewrites rather than growing. Still unexamined: `pg_upgrade`
-   and `pg_restore --section` ordering.
+   `ALTER INDEX ... ATTACH PARTITION` (stock refuses it on an index),
+   `pg_upgrade` (covered by `src/bin/pg_upgrade/t/007_spanning_upgrade.pl`), and
+   `pg_restore` section ordering — verified clean for all four of the orders
+   worth trying: the normal pre-data/data/post-data, the adversarial
+   pre-data/post-data/data where the index exists before the rows arrive, a
+   plain text dump through `psql`, and `--schema-only` followed by
+   `--data-only`. Each restored 70 of 70 entries with the map, the marker,
+   enforcement and `heapallindexed` all intact.
+
+   **The sweep is complete.** Three results from it are worth not
+   rediscovering. A rewrite that does *not* re-create the index is safe, because
+   `reindex_relation` repopulates a spanning index correctly — that is why `SET
+   UNLOGGED` and `SET ACCESS METHOD` were fine where `ALTER COLUMN TYPE` was
+   not. An entry count of twice the row count after a rewrite is **not** a
+   defect: it is live entries plus retired `LP_DEAD` ones, and it stays put
+   across repeated rewrites rather than growing. And `007_spanning_upgrade.pl`
+   was missing from the gate this program had been running, which is how it
+   went unrun for a day of changes that touched the binary-upgrade path's
+   neighbourhood; the README now lists all seven suites.
 
 ## 5. The durable lesson
 
