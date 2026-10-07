@@ -264,6 +264,13 @@ partition tree (`tablecmds.c`, `index.c`, `heap.c`):
   partition. Like CREATE and ATTACH, it scans each leaf the way a stock index
   build scans its table and holds `ShareLock` on every leaf until commit, since
   locking the root alone would leave the leaves writable.
+- **A rewriting `ALTER TABLE` is refused** while the table carries a spanning
+  index. The rewrite rebuilds each index from the relation it rewrote, and a
+  spanning index's entries come from the leaves, so nothing would repopulate it.
+  In practice this means `ALTER COLUMN ... TYPE` on a spanning key column: drop
+  the index, change the type, recreate the index. A binary-coercible change (the
+  index's contents carry over verbatim) is unaffected, so an ordinary column's
+  type can still be changed.
 - **`CONCURRENTLY` is not supported for a spanning index**, because the
   concurrent paths build a replacement from the index's own relation and a
   spanning index's rows are in the leaves. `CREATE INDEX CONCURRENTLY ... GLOBAL`

@@ -36,6 +36,32 @@ Newest first.
   A declarative root was never affected: stock's own refusals cover it. Both
   defects were the inheritance half of a rule applied only to partitioning.
 
+- **A rewriting `ALTER TABLE` no longer corrupts or crashes on a spanning
+  index.** A rewriting `ALTER TABLE` drops each index, re-creates it with the
+  build skipped, rewrites the heap, and lets the rewrite rebuild the index from
+  the relation it rewrote. A `GLOBAL` index's entries come from the leaves
+  instead, and nothing after the rewrite repopulates one, so
+  `ALTER TABLE ... ALTER COLUMN TYPE` on a spanning key column failed — in one
+  of two ways, depending on the target type. For a type with the same storage
+  layout (`int` → `bigint`), a bare `could not read blocks 0..0` from the
+  per-leaf rebuild, which fires while the re-created index still has no
+  metapage. For one with a different layout (`bigint` → `numeric`), a **backend
+  abort** in `slot_deform_heap_tuple`, reading pre-rewrite tuples against the
+  new tuple descriptor. Declarative and inheritance roots were equally affected.
+
+  The rewrite is now refused for a table carrying a spanning index, with the
+  workaround in the hint: drop the index, make the change, recreate the index.
+  A binary-coercible change is still supported and still works — the existing
+  index contents carry over verbatim — so an ordinary column's type can be
+  changed on a spanning tree as before.
+
+- **The spanning backfill no longer runs when the index build was skipped.**
+  `CREATE INDEX`'s population step ignored `skip_build`, so when `ALTER TABLE`
+  had handed it the old index's relfilenumber to reuse, it inserted every row a
+  second time — 120 entries for 60 rows. (The duplicates were inert rather than
+  wrong: the uniqueness probe resolves entries by `partseq`. But the index was
+  twice the size it should be.)
+
 - **`bt_index_check(idx, heapallindexed => true)` no longer passes a leaf whose
   rows it cannot verify.** A leaf with no `pg_index_partition` row has no entries
   in the index, so its rows are unenforced; the check reported that only when

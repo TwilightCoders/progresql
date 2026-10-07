@@ -12,9 +12,12 @@ monitoring layer actively trying to verify itself. Then two deliberate sweeps of
 the same ground — auditing for the predicate in section 2, and walking the
 command surface asking what each command does to a spanning index.
 
-Eleven defects have come out of it. **Not one of them produced an error, a
-slowdown, or a log line.** That is the finding worth carrying forward, more than
-any individual bug.
+Thirteen defects have come out of it, and **all but one were silent — no error,
+no slowdown, no log line.** That is the finding worth carrying forward, more than
+any individual bug. The exception is 3.8, which failed loudly in both its forms:
+a bare I/O error, or a backend abort, depending on the column's target type. It
+is in this document anyway, because the obvious fix for it would have made it
+silent — see there.
 
 ---
 
@@ -33,6 +36,7 @@ specific reason it cannot surface:
 | A build indexing **HOT-updated rows at an unfollowable TID** | the probe treats the row as absent, so the index looks consistent and simply does not enforce |
 | `REINDEX ... CONCURRENTLY` **removing the spanning marker** | the index stops being spanning, so every check verifies it the ordinary way and passes — including `heapallindexed` |
 | The missing-leaf detector gated on **`reltuples`** | a stale estimate reads as "nothing to report"; the check returns clean |
+| A rewriting `ALTER TABLE` **leaving the index unbuilt** | this one does *not* hide (3.8) — but the first fix for it would have, by swallowing the error and leaving the index empty and `indisvalid` |
 
 The practical consequence: **a hardening program for this feature cannot be built
 out of symptom detection.** There is no symptom. It has to assert invariants
@@ -47,8 +51,8 @@ directly and continuously —
   carry it
 
 — because every one was found by measuring an invariant, by auditing for a
-pattern, or by sweeping the command surface, and **none** by something failing
-loudly. The last row of the table is why the marker belongs on that list: a check
+pattern, or by sweeping the command surface, and **none** by a report from the
+field. The marker is on that list because of `REINDEX ... CONCURRENTLY`: a check
 that trusts the index to still be spanning cannot see it stop being spanning.
 
 ## 2. The predictive theme: declarative supported, inheritance left behind
@@ -216,7 +220,52 @@ leaf's actual storage.
 detector itself: a verification step keyed on a statistic is not a verification
 step.
 
-### 3.8 `idx_scan = 0` is by design and must be documented where operators look
+### 3.8 A rewriting `ALTER TABLE` could not rebuild the index — **FIXED**
+
+Found by continuing the command-surface sweep that produced 3.6. A rewriting
+`ALTER TABLE` drops each index, re-creates it with the build skipped, rewrites
+the heap in phase 3, and lets the rewrite rebuild the index from the relation it
+rewrote. A spanning index's entries are not in that relation, and **no step after
+the rewrite repopulates one**.
+
+What saved it from being silent is the per-leaf rebuild `finish_heap_swap` runs:
+it fires while the re-created index still has no storage, so it fails. How it
+fails depends on the column's target type:
+
+| target type | failure |
+|---|---|
+| same storage layout (`int` → `bigint`) | bare `could not read blocks 0..0` — the re-created index has no metapage yet |
+| different storage layout (`bigint` → `numeric`) | **backend abort**: `Assert(false)` in `slot_deform_heap_tuple`, reading pre-rewrite tuples against the new descriptor |
+
+Declarative and inheritance roots alike — the one finding here that is not
+inheritance-specific.
+
+**The first fix was worse than the bug.** Making the per-leaf rebuild skip an
+index with no storage is a two-line change, and it works: the command succeeds.
+It also leaves the spanning index empty, `indisvalid`, with its partseq map
+deleted and uniqueness silently unenforced — the exact failure of 3.2, delivered
+by the repair. Reverted.
+
+The fix is a refusal, as for `REINDEX CONCURRENTLY` and sub-partitioning: the
+operation was never implemented, and there is nowhere in the rewrite sequence to
+implement it. **Given a choice between a loud failure and a quiet one on this
+feature, take the loud one** — section 1 is the whole reason.
+
+A binary-coercible change is supported and still works: `TryReuseIndex` hands
+the old relfilenumber over and the contents carry across verbatim, so an
+ordinary column's type can still be changed on a spanning tree.
+
+The sweep also found the population step ignoring `skip_build`, which had been
+inserting a second copy of every row whenever that reuse happened (120 entries
+for 60 rows). Inert — the probe resolves by `partseq` — but twice the size.
+
+**Cost:** none realised, and this is the one finding here a user would have
+reported — `ALTER COLUMN id TYPE numeric`, an ordinary migration, takes the
+cluster down. The lasting value is the rejected fix: it is the clearest available
+demonstration that on this feature a repair must be checked for whether it
+silences the symptom rather than removing the cause.
+
+### 3.9 `idx_scan = 0` is by design and must be documented where operators look
 
 `plancat.c` skips spanning indexes outright: rows live in the leaves, the root has
 no storage, and the appended discriminator makes the key shape useless for
@@ -227,7 +276,7 @@ in read performance and *everything* in enforcement — so no query ever gets
 slower to warn you. Second, an operator reading "unused index, 0 scans" on a
 monitoring dashboard would draw exactly the wrong conclusion and might drop it.
 
-### 3.9 The self-heal pathology — a warning owed to consumers
+### 3.10 The self-heal pathology — a warning owed to consumers
 
 A monitoring layer paired `bt_index_check` with automatic `REINDEX` of anything
 it called corrupt. `REINDEX` rebuilt the index empty; `bt_index_check` returns
@@ -240,7 +289,7 @@ consumer pairing detect-with-auto-repair against this fork can reproduce it.
 **Do not auto-repair a spanning index on the basis of a structural check.** Until
 3.1 lands, verification and repair must not be wired to each other.
 
-### 3.10 Non-recursive row counts against an inheritance tree
+### 3.11 Non-recursive row counts against an inheritance tree
 
 Two independent consumers each counted a root's depth-1 children and missed a
 deep child holding most of the volume — one reported 1,105,275 rows against a real
@@ -260,8 +309,8 @@ individual bugs:
 1. ~~**Make `heapallindexed` work for spanning indexes** (3.1).~~ **Done in
    0.2.9** — the traversal was indeed already solved by `spanning_backfill_leaf`;
    the fingerprint pass now walks the same leaf set and probes instead of
-   inserting. This retires 3.9 as a hazard (a structural check is no longer the
-   only check available) and gives 3.10 a supported answer.
+   inserting. This retires 3.10 as a hazard (a structural check is no longer the
+   only check available) and gives 3.11 a supported answer.
 2. **An invariant assertion suite** rather than symptom detection, per section 1 —
    entries vs recursive rows, clone counts across `INHERIT`/`NO INHERIT`, entry
    count stable across rebuild, **and the spanning marker still set**. These are
@@ -269,18 +318,18 @@ individual bugs:
    the argument for the suite: it is the one finding that the best available
    check certified as healthy.
 3. ~~**The `NO INHERIT` counterpart** (3.4).~~ **Done in 0.2.9.**
-4. **Operator-facing documentation** of 3.8 and 3.9, where someone reading a
+4. **Operator-facing documentation** of 3.9 and 3.10, where someone reading a
    dashboard will meet it.
 5. **Finish the command-surface sweep.** 3.6 came from asking of each command
    what it does to a spanning index. Covered so far: `REINDEX` (all forms),
    `CREATE INDEX`, `DROP INDEX` (incl. `CONCURRENTLY`), `CLUSTER`, `VACUUM FULL`
    on root and leaf, `TRUNCATE`, `DETACH` (incl. `CONCURRENTLY`), `NO INHERIT`,
-   `ATTACH`, `INHERIT`, `DROP TABLE`. Still unexamined: `ALTER TABLE ... ALTER
-   COLUMN TYPE` on a spanning key column (currently refused, but with the
-   unintelligible message `index creation on system columns is not supported` —
-   the discriminator leaking into user-facing output), `ALTER TABLE ... SET
-   TABLESPACE`, `ALTER INDEX ... ATTACH PARTITION`, `pg_upgrade` and
-   `pg_restore --section` ordering.
+   `ATTACH`, `INHERIT`, `DROP TABLE`, `ALTER COLUMN TYPE` (3.8), `ADD`/`DROP`/
+   `RENAME COLUMN`, `ALTER INDEX RENAME`, `SET TABLESPACE`. Still unexamined:
+   `ALTER TABLE ... SET ACCESS METHOD` and anything else that sets
+   `tab->rewrite` by another route (3.8's refusal covers them, but only the
+   `ALTER COLUMN TYPE` route has been exercised), `ALTER INDEX ... ATTACH
+   PARTITION`, `pg_upgrade`, and `pg_restore --section` ordering.
 
 ## 5. The durable lesson
 
