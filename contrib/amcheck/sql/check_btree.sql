@@ -208,6 +208,37 @@ SELECT bt_index_check('amspani_g', heapallindexed => true);
 SELECT bt_index_parent_check('amspani_g', heapallindexed => true);
 DROP TABLE amspani_a, amspani_b, amspani CASCADE;
 
+-- A leaf with no pg_index_partition row holds rows the index cannot cover, so
+-- cross-partition uniqueness is not enforced for them.  Whether to report that
+-- was decided on reltuples -- a planner estimate, 0 for a leaf analysed while
+-- empty however many rows it holds now, and -1 before the first ANALYZE.  The
+-- report was therefore skipped in exactly the case it exists for.  Decide it on
+-- the leaf's storage instead.
+CREATE TABLE amspanz (id int NOT NULL, v int);
+CREATE TABLE amspanz_a () INHERITS (amspanz);
+CREATE UNIQUE INDEX amspanz_g ON amspanz (id) GLOBAL;
+ANALYZE amspanz_a;                              -- reltuples := 0, while empty
+INSERT INTO amspanz_a SELECT g, 0 FROM generate_series(1, 500) g;
+SELECT reltuples FROM pg_class WHERE relname = 'amspanz_a';
+SET allow_system_table_mods = on;
+DELETE FROM pg_index_partition
+ WHERE indpartidxid = 'amspanz_g'::regclass
+   AND indpartrelid = 'amspanz_a'::regclass;
+RESET allow_system_table_mods;
+SELECT bt_index_check('amspanz_g', heapallindexed => true);
+
+-- but an unregistered leaf that has never held a row is not a problem
+CREATE TABLE amspany (id int NOT NULL, v int);
+CREATE TABLE amspany_a () INHERITS (amspany);
+CREATE UNIQUE INDEX amspany_g ON amspany (id) GLOBAL;
+SET allow_system_table_mods = on;
+DELETE FROM pg_index_partition
+ WHERE indpartidxid = 'amspany_g'::regclass
+   AND indpartrelid = 'amspany_a'::regclass;
+RESET allow_system_table_mods;
+SELECT bt_index_check('amspany_g', heapallindexed => true);
+DROP TABLE amspanz_a, amspanz, amspany_a, amspany CASCADE;
+
 -- cleanup
 DROP TABLE bttest_a;
 DROP TABLE bttest_b;

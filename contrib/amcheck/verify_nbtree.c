@@ -41,6 +41,7 @@
 #include "common/pg_prng.h"
 #include "lib/bloomfilter.h"
 #include "miscadmin.h"
+#include "storage/bufmgr.h"
 #include "storage/smgr.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -2825,8 +2826,17 @@ bt_spanning_check_heapallindexed(BtreeCheckState *state, IndexInfo *indexinfo)
 			 * A leaf with no partseq has no entries in this index, so it has
 			 * nothing to verify -- but it also means the index does not cover
 			 * rows that it should.  Report rather than skip silently.
+			 *
+			 * Decide that on the leaf's actual storage, not on reltuples:
+			 * reltuples is a planner estimate, -1 until the first ANALYZE and
+			 * 0 for a leaf analysed while empty and filled since.  Either
+			 * value would have skipped the report on a leaf holding rows,
+			 * which is exactly the case this branch exists to catch.  A leaf
+			 * with no blocks has certainly never held a row; one with blocks
+			 * has been written to and still is not registered, which is worth
+			 * reporting whether or not those rows are still live.
 			 */
-			if (leafRel->rd_rel->reltuples != 0)
+			if (RelationGetNumberOfBlocks(leafRel) != 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_INDEX_CORRUPTED),
 						 errmsg("table \"%s\" has no partseq in spanning index \"%s\"",
