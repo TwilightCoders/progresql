@@ -4,6 +4,46 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
+## Unreleased
+
+### Fixed
+- **`CONCURRENTLY` no longer destroys a spanning index.** The concurrent index
+  paths build a replacement by scanning the index's own relation, and a `GLOBAL`
+  index's rows are not there — they are in the leaves. `REINDEX INDEX
+  CONCURRENTLY` was already refused for that reason, but the guard sat only on
+  that one entry point:
+
+  - **`REINDEX TABLE` / `SCHEMA` / `DATABASE CONCURRENTLY` reported success and
+    silently de-globalised the index.** On a table-inheritance root the
+    replacement was written to `pg_index` without the spanning marker, so a
+    `GLOBAL` index became an ordinary unique index on `(key, tableoid)` — empty,
+    marked `indisvalid`, with its whole `pg_index_partition` map deleted.
+    Cross-child uniqueness was gone permanently, and no check could see it:
+    once the marker is absent `amcheck` verifies the ordinary way, against the
+    root's own (empty) heap, and passes. A routine `REINDEX SCHEMA CONCURRENTLY`
+    was enough to trigger it. These forms now skip a spanning index with a
+    warning, as stock already does for an exclusion constraint, so one spanning
+    index cannot abort a whole sweep; the table's other indexes are still
+    rebuilt.
+  - **`CREATE INDEX CONCURRENTLY ... GLOBAL` failed with a bare storage error.**
+    `CONCURRENTLY` defers the build, so the population step ran against an index
+    whose relation file had not been initialised: `could not read blocks 0..0 in
+    file ...`. Stock refuses `CONCURRENTLY` on a partitioned table, which covers
+    a declarative root, but an inheritance root is an ordinary table and reached
+    the build. Now refused with `cannot create a spanning (GLOBAL) index
+    concurrently`.
+
+  A declarative root was never affected: stock's own refusals cover it. Both
+  defects were the inheritance half of a rule applied only to partitioning.
+
+- **`bt_index_check(idx, heapallindexed => true)` no longer passes a leaf whose
+  rows it cannot verify.** A leaf with no `pg_index_partition` row has no entries
+  in the index, so its rows are unenforced; the check reported that only when
+  `reltuples` was non-zero. `reltuples` is a planner estimate — `-1` before the
+  first `ANALYZE`, and `0` for a leaf analysed while empty however many rows it
+  holds now — so the report was skipped in the case it exists for. The decision
+  is now made on the leaf's actual storage.
+
 ## 2026-09-15 (v18.3-0.2.9)
 
 ### Fixed

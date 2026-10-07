@@ -1,18 +1,20 @@
-# Hardening the spanning-index feature: what production found, and why none of it announced itself
+# Hardening the spanning-index feature: why none of it announces itself
 
 **Status: active program. Items below are individually tracked; this document is
 the pattern behind them.**
 
 Most of the spanning feature's test coverage is synthetic — suites written
 alongside the code, exercising what the author already had in mind. This document
-records what a *production* workload found instead, and it found a different
-class of thing: an inheritance tree of ~25 tables and ~1.6M rows carrying ~21
-polymorphic foreign keys, under seven weeks of uninterrupted writes, with a
-monitoring layer actively trying to verify itself.
+records what found the rest, and it was a different class of thing. First a
+*production* workload: an inheritance tree of ~25 tables and ~1.6M rows carrying
+~21 polymorphic foreign keys, under seven weeks of uninterrupted writes, with a
+monitoring layer actively trying to verify itself. Then two deliberate sweeps of
+the same ground — auditing for the predicate in section 2, and walking the
+command surface asking what each command does to a spanning index.
 
-Seven defects came out of it. **Not one of them produced an error, a slowdown, or
-a log line.** That is the finding worth carrying forward, more than any individual
-bug.
+Eleven defects have come out of it. **Not one of them produced an error, a
+slowdown, or a log line.** That is the finding worth carrying forward, more than
+any individual bug.
 
 ---
 
@@ -28,6 +30,9 @@ specific reason it cannot surface:
 | Entries left pointing at **pre-rewrite TIDs** | surfaces arbitrarily later, as a bare `could not read blocks` from an unrelated `INSERT` |
 | `NO INHERIT` leaving **FK clones** behind | the command succeeds; the failure appears only at a later `DROP` |
 | `REINDEX CONCURRENTLY` **not refused** | the operation an operator chooses *because* they are being careful about locks |
+| A build indexing **HOT-updated rows at an unfollowable TID** | the probe treats the row as absent, so the index looks consistent and simply does not enforce |
+| `REINDEX ... CONCURRENTLY` **removing the spanning marker** | the index stops being spanning, so every check verifies it the ordinary way and passes — including `heapallindexed` |
+| The missing-leaf detector gated on **`reltuples`** | a stale estimate reads as "nothing to report"; the check returns clean |
 
 The practical consequence: **a hardening program for this feature cannot be built
 out of symptom detection.** There is no symptom. It has to assert invariants
@@ -38,8 +43,13 @@ directly and continuously —
 - index size against what the row count implies
 - entry count stable across a rebuild
 
-— because every one of the seven was found either by measuring an invariant or by
-auditing for a pattern, and **none** by something failing loudly.
+- the spanning marker (`pg_index_is_global`) still set on every index that should
+  carry it
+
+— because every one was found by measuring an invariant, by auditing for a
+pattern, or by sweeping the command surface, and **none** by something failing
+loudly. The last row of the table is why the marker belongs on that list: a check
+that trusts the index to still be spanning cannot see it stop being spanning.
 
 ## 2. The predictive theme: declarative supported, inheritance left behind
 
@@ -52,6 +62,11 @@ partitioning** and leaves **table inheritance** behind. It shows up two ways:
    sites did this independently.
 2. **An inheritance counterpart never written** for a partition operation that
    has one — e.g. `DETACH PARTITION` cleans up FK clones; `NO INHERIT` does not.
+3. **A guard placed on one entry point and not its siblings.** `REINDEX INDEX
+   CONCURRENTLY` was refused; `REINDEX TABLE` / `SCHEMA` / `DATABASE
+   CONCURRENTLY` reach the same code and were not (3.6). Stock's own refusal of
+   `CONCURRENTLY` on a partitioned table hides this: it covers the declarative
+   root, so the gap only shows on an inheritance root.
 
 Section 1 says *what the failures look like*; this says *where to look for them*.
 Together they are the search: **for any spanning behaviour, ask what the
@@ -130,7 +145,78 @@ counterpart.
 affected base FK, drop the table, recreate the FKs, in a single transaction (see
 README Limitations). Ranked below 3.1 because a workaround exists.
 
-### 3.5 `idx_scan = 0` is by design and must be documented where operators look
+### 3.5 Index builds read the leaves wrongly, twice — **FIXED in 0.2.9**
+
+Both defects sat in the one step that puts entries in a spanning index at all
+(there is no other: `btbuild` skips the root heap scan), so both affected every
+path that fills one — `CREATE INDEX`, `ADD CONSTRAINT`, `REINDEX`, `ATTACH`,
+`INHERIT`, and the post-rewrite rebuild.
+
+- **HOT-updated rows were indexed at the heap-only tuple's TID.** The leaves were
+  read with an ordinary MVCC scan, which returns an updated row at its own TID;
+  no index fetch can start from one, so the uniqueness probe treated the row as
+  gone and accepted a duplicate of its key. Any row whose non-key columns had
+  been updated before the build was unprotected afterwards.
+- **Leaves stayed writable during the build.** Only the root was locked, and a
+  spanning index's rows are in the leaves, so the root's lock excluded no writer.
+  **Measured: 409,508 entries for 430,000 rows** after 30,000 concurrent inserts
+  into one child during a `REINDEX`. Under `REPEATABLE READ` the build also
+  missed rows committed after its snapshot.
+
+Fixed by reading each leaf exactly as a stock index build reads its table
+(`table_index_build_scan`) and holding every leaf in `ShareLock` to commit.
+The lock order is load-bearing: a writer takes its leaf then the index, so
+`REINDEX INDEX` must take the leaf locks during name lookup, before the index's
+`AccessExclusiveLock` — taking them afterwards deadlocked.
+
+**Cost:** this is 3.2's sibling and was found the same way, by measuring entries
+against a recursive row count. Note that the first defect is invisible to any
+test that does not `UPDATE` before building, and the second to any test that is
+not concurrent; the original suite did neither.
+
+### 3.6 `CONCURRENTLY` de-globalised the index — **FIXED**
+
+`REINDEX INDEX CONCURRENTLY` was refused because the concurrent path builds a
+replacement from the index's own relation and never reaches the repopulation
+step. The guard was placed on that one entry point, and **`REINDEX TABLE` /
+`SCHEMA` / `DATABASE CONCURRENTLY` walked straight past it.**
+
+On an inheritance root the result was not merely hollow. The replacement was
+written to `pg_index` **without the spanning marker** (`indnuniqatts` 1 → 0), so
+a `GLOBAL` index became an ordinary unique index on `(key, tableoid)`, empty,
+marked `indisvalid`, with its entire `pg_index_partition` map deleted. The
+command reported success.
+
+This is the worst instance of section 1 found so far, because it **defeats the
+detector built for section 3.1**: once the marker is gone `amcheck` verifies the
+ordinary way — against the inheritance root's own, empty, heap — and passes
+`heapallindexed`. Entry counts, index size and `pg_index_is_global` are the only
+observables that move, and nothing watches the last one.
+
+`CREATE INDEX CONCURRENTLY ... GLOBAL` had the matching gap: it reached the
+population step with an uninitialised index relation and failed with a bare
+`could not read blocks 0..0`.
+
+**Cost:** none realised — found by sweeping the command surface rather than by a
+report. Worth noting how it would have been found in production: a routine
+`REINDEX SCHEMA CONCURRENTLY`, chosen *because* it avoids locks, with no error
+and nothing to see afterwards.
+
+### 3.7 The missing-leaf detector decided on a planner estimate — **FIXED**
+
+The `heapallindexed` path added in 0.2.9 reports a leaf that has no
+`pg_index_partition` row, since its rows cannot be covered by the index — but it
+gated the report on `reltuples != 0`. `reltuples` is an estimate: `-1` before the
+first `ANALYZE`, and `0` for a leaf analysed while empty however many rows it
+holds now. A leaf analysed empty and filled afterwards was skipped silently,
+which is the exact shape of the case the branch exists for. It now decides on the
+leaf's actual storage.
+
+**Cost:** none realised. It belongs here as section 1's lesson applied to the
+detector itself: a verification step keyed on a statistic is not a verification
+step.
+
+### 3.8 `idx_scan = 0` is by design and must be documented where operators look
 
 `plancat.c` skips spanning indexes outright: rows live in the leaves, the root has
 no storage, and the appended discriminator makes the key shape useless for
@@ -141,7 +227,7 @@ in read performance and *everything* in enforcement — so no query ever gets
 slower to warn you. Second, an operator reading "unused index, 0 scans" on a
 monitoring dashboard would draw exactly the wrong conclusion and might drop it.
 
-### 3.6 The self-heal pathology — a warning owed to consumers
+### 3.9 The self-heal pathology — a warning owed to consumers
 
 A monitoring layer paired `bt_index_check` with automatic `REINDEX` of anything
 it called corrupt. `REINDEX` rebuilt the index empty; `bt_index_check` returns
@@ -154,7 +240,7 @@ consumer pairing detect-with-auto-repair against this fork can reproduce it.
 **Do not auto-repair a spanning index on the basis of a structural check.** Until
 3.1 lands, verification and repair must not be wired to each other.
 
-### 3.7 Non-recursive row counts against an inheritance tree
+### 3.10 Non-recursive row counts against an inheritance tree
 
 Two independent consumers each counted a root's depth-1 children and missed a
 deep child holding most of the volume — one reported 1,105,275 rows against a real
@@ -174,19 +260,39 @@ individual bugs:
 1. ~~**Make `heapallindexed` work for spanning indexes** (3.1).~~ **Done in
    0.2.9** — the traversal was indeed already solved by `spanning_backfill_leaf`;
    the fingerprint pass now walks the same leaf set and probes instead of
-   inserting. This retires 3.6 as a hazard (a structural check is no longer the
-   only check available) and gives 3.7 a supported answer.
+   inserting. This retires 3.9 as a hazard (a structural check is no longer the
+   only check available) and gives 3.10 a supported answer.
 2. **An invariant assertion suite** rather than symptom detection, per section 1 —
    entries vs recursive rows, clone counts across `INHERIT`/`NO INHERIT`, entry
-   count stable across rebuild. These are the checks that found everything here.
+   count stable across rebuild, **and the spanning marker still set**. These are
+   the checks that found everything here. 3.6 adds the marker to the list and is
+   the argument for the suite: it is the one finding that the best available
+   check certified as healthy.
 3. ~~**The `NO INHERIT` counterpart** (3.4).~~ **Done in 0.2.9.**
-4. **Operator-facing documentation** of 3.5 and 3.6, where someone reading a
+4. **Operator-facing documentation** of 3.8 and 3.9, where someone reading a
    dashboard will meet it.
+5. **Finish the command-surface sweep.** 3.6 came from asking of each command
+   what it does to a spanning index. Covered so far: `REINDEX` (all forms),
+   `CREATE INDEX`, `DROP INDEX` (incl. `CONCURRENTLY`), `CLUSTER`, `VACUUM FULL`
+   on root and leaf, `TRUNCATE`, `DETACH` (incl. `CONCURRENTLY`), `NO INHERIT`,
+   `ATTACH`, `INHERIT`, `DROP TABLE`. Still unexamined: `ALTER TABLE ... ALTER
+   COLUMN TYPE` on a spanning key column (currently refused, but with the
+   unintelligible message `index creation on system columns is not supported` —
+   the discriminator leaking into user-facing output), `ALTER TABLE ... SET
+   TABLESPACE`, `ALTER INDEX ... ATTACH PARTITION`, `pg_upgrade` and
+   `pg_restore --section` ordering.
 
 ## 5. The durable lesson
 
-Four of these seven were found by auditing for a pattern; three by measuring an
-invariant. **None** by something failing loudly, because none of them can fail
-loudly. A feature whose failures are silent by construction cannot be hardened by
+Three were found by measuring an invariant; the rest by auditing for a pattern or
+sweeping the command surface. **None** by something failing loudly, because none
+of them can fail loudly. A feature whose failures are silent by construction cannot be hardened by
 waiting — only by asserting, and by asking of every new behaviour what the
-inheritance case does and what the undo does.
+inheritance case does, what the undo does, and which sibling entry points reach
+the same code.
+
+One corollary earned the hard way in 3.6: **a check can only see failures that
+leave the thing it checks intact.** The detector built in 0.2.9 to catch a hollow
+spanning index passes cleanly on an index that stopped being spanning, because
+there is then nothing for it to check. Verification has to assert that the object
+is still the object.

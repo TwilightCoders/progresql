@@ -264,6 +264,13 @@ partition tree (`tablecmds.c`, `index.c`, `heap.c`):
   partition. Like CREATE and ATTACH, it scans each leaf the way a stock index
   build scans its table and holds `ShareLock` on every leaf until commit, since
   locking the root alone would leave the leaves writable.
+- **`CONCURRENTLY` is not supported for a spanning index**, because the
+  concurrent paths build a replacement from the index's own relation and a
+  spanning index's rows are in the leaves. `CREATE INDEX CONCURRENTLY ... GLOBAL`
+  and `REINDEX INDEX CONCURRENTLY` are refused; `REINDEX TABLE` / `SCHEMA` /
+  `DATABASE CONCURRENTLY` skip the spanning index with a warning and rebuild the
+  table's other indexes, so **a spanning index is never rebuilt by a
+  `CONCURRENTLY` sweep** — reindex it explicitly without `CONCURRENTLY`.
 - **COPY** — flows through the executor INSERT path, so it's covered for free.
 - **dump / restore / `pg_upgrade`** — `pg_get_indexdef` / `pg_get_constraintdef`
   and `pg_dump` clip the trailing discriminator and emit `GLOBAL`, so a dump
