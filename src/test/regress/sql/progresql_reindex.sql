@@ -156,3 +156,40 @@ DROP TABLE pb_c, pb CASCADE;
 DROP TABLE rw_c, rw CASCADE;
 DROP TABLE rx_a, rx_b, rx CASCADE;
 DROP TABLE rp CASCADE;
+
+-- ------------------------------------------------- CONCURRENTLY is refused
+-- The concurrent index paths build the replacement from the index's own
+-- relation and never reach the spanning repopulation step, so there is nothing
+-- for them to find: a spanning index's rows are in the leaves.  REINDEX
+-- CONCURRENTLY went further and rewrote pg_index without the spanning marker,
+-- degrading a GLOBAL index into a plain unique index on (key, tableoid) --
+-- empty, indisvalid, and with its whole partseq map deleted.  Nothing reported
+-- it, because once the marker is gone amcheck verifies the ordinary way,
+-- against the root's own (empty) heap, and passes.
+--
+-- REINDEX INDEX names the index, so it errors.  The TABLE/SCHEMA/DATABASE
+-- forms skip it with a warning instead, as stock does for an exclusion
+-- constraint, so one spanning index cannot abort a whole sweep -- and the
+-- table's other indexes must still be rebuilt.
+CREATE TABLE cc (id int NOT NULL, k int NOT NULL);
+CREATE TABLE cc_a () INHERITS (cc);
+CREATE TABLE cc_b () INHERITS (cc);
+INSERT INTO cc_a SELECT g, 1 FROM generate_series(1, 20) g;
+INSERT INTO cc_b SELECT g, 2 FROM generate_series(21, 40) g;
+CREATE UNIQUE INDEX CONCURRENTLY cc_gidx ON cc (id) GLOBAL;
+CREATE UNIQUE INDEX cc_gidx ON cc (id) GLOBAL;
+CREATE INDEX cc_k ON cc (k);
+CREATE TEMP TABLE cc_before AS
+    SELECT relname, relfilenode FROM pg_class
+     WHERE relname IN ('cc_gidx', 'cc_k');
+REINDEX INDEX CONCURRENTLY cc_gidx;
+REINDEX TABLE CONCURRENTLY cc;
+-- the marker, the partseq map and the entries all survive
+SELECT pg_index_is_global('cc_gidx'::regclass) AS still_global,
+       (SELECT count(*) FROM pg_index_partition
+         WHERE indpartidxid = 'cc_gidx'::regclass) AS map_rows;
+SELECT b.relname, b.relfilenode <> c.relfilenode AS rebuilt
+  FROM cc_before b JOIN pg_class c USING (relname) ORDER BY b.relname;
+INSERT INTO cc_b VALUES (1, 2);                  -- dup: enforcement intact
+SELECT count(*) AS rows FROM cc;
+DROP TABLE cc_a, cc_b, cc CASCADE;

@@ -784,6 +784,26 @@ DefineIndex(Oid tableId,
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("GLOBAL is only supported for UNIQUE or PRIMARY KEY indexes")));
+
+		/*
+		 * A spanning index cannot be built concurrently.  CONCURRENTLY sets
+		 * INDEX_CREATE_SKIP_BUILD and defers the build to the multi-transaction
+		 * phases, which populate an index from its own relation; a spanning
+		 * index's rows are in the leaves, so those phases find nothing, and the
+		 * population step below (BuildSpanningIndexFromPartitions) would run
+		 * against an index whose relation file has not been initialised --
+		 * reported as a bare "could not read blocks 0..0".  Stock already
+		 * refuses CONCURRENTLY on a partitioned table, which covers a
+		 * declarative root; an inheritance root is an ordinary table and
+		 * reaches here, so refuse it on the spanning marker instead of the
+		 * relkind.  Consistent with REINDEX CONCURRENTLY, which is refused for
+		 * the same reason.
+		 */
+		if (concurrent)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot create a spanning (GLOBAL) index concurrently"),
+					 errhint("Use CREATE INDEX without CONCURRENTLY.")));
 	}
 
 	progresql_bypass = stmt->isglobal;
@@ -3849,6 +3869,32 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 								 errmsg("cannot reindex exclusion constraint index \"%s.%s\" concurrently, skipping",
 										get_namespace_name(get_rel_namespace(cellOid)),
 										get_rel_name(cellOid))));
+
+					/*
+					 * ProgreSQL: a spanning (GLOBAL) index cannot be rebuilt
+					 * concurrently, for the reason REINDEX INDEX CONCURRENTLY
+					 * is refused outright below: the concurrent path builds the
+					 * replacement by scanning the index's own relation, which
+					 * holds none of the rows -- they live in the leaves -- and
+					 * it never reaches BuildSpanningIndexFromPartitions, which
+					 * exists only on the plain reindex path.  The command then
+					 * reports success and leaves an EMPTY index marked
+					 * indisvalid, silently dropping cross-partition uniqueness.
+					 *
+					 * Skip it with a warning rather than erroring, as stock
+					 * does for an exclusion constraint just above: this loop
+					 * serves REINDEX TABLE / SCHEMA / DATABASE CONCURRENTLY,
+					 * where one spanning index must not abort the rebuild of
+					 * everything else.  REINDEX INDEX CONCURRENTLY names the
+					 * index explicitly and so errors instead.
+					 */
+					else if (RelationIsSpanning(indexRelation))
+						ereport(WARNING,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("cannot reindex spanning (GLOBAL) index \"%s.%s\" concurrently, skipping",
+										get_namespace_name(get_rel_namespace(cellOid)),
+										get_rel_name(cellOid)),
+								 errhint("Use REINDEX INDEX without CONCURRENTLY.")));
 					else
 					{
 						ReindexIndexInfo *idx;
