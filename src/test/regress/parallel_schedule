@@ -146,6 +146,10 @@ test: progresql_partial
 # progresql_reindex runs serially: it REINDEXes spanning indexes over both an
 # inheritance root and a declarative root, and inspects index size.
 test: progresql_reindex
+# progresql_invariants runs serially: it queries the global pg_index_partition
+# catalog, VACUUMs, and inspects index pages -- the same reasons as
+# progresql_inherit and progresql_churn_vacuum.
+test: progresql_invariants
 test: progresql_dumpdef
 
 # ----------
