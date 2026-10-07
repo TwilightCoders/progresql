@@ -304,7 +304,7 @@ ordinary thing to do to a bulk-load table. Note which check caught it:
 index tuple` — 3.1's work doing exactly its job, on the one finding here whose
 damage arrives long after the command that caused it.
 
-### 3.10 `idx_scan = 0` is by design and must be documented where operators look
+### 3.10 Scan counts do not mean what an operator expects — **DOCUMENTED**
 
 `plancat.c` skips spanning indexes outright: rows live in the leaves, the root has
 no storage, and the appended discriminator makes the key shape useless for
@@ -314,6 +314,24 @@ planning. A spanning index is **never** read by a query.
 in read performance and *everything* in enforcement — so no query ever gets
 slower to warn you. Second, an operator reading "unused index, 0 scans" on a
 monitoring dashboard would draw exactly the wrong conclusion and might drop it.
+
+Writing the operator page for this corrected the statement it had been carrying,
+which was wrong in both directions:
+
+- On a **declarative** root the index is **absent from `pg_stat_user_indexes` and
+  `pg_stat_all_indexes` altogether** — those views admit only tables of relkind
+  `r`/`t`/`m`, and a partitioned root is `p`. It can never appear in an
+  "unused indexes" report, because it does not appear at all.
+  `pg_stat_get_numscans(indexrelid)` works on both kinds of root.
+- On an **inheritance** root it is present and `idx_scan` is **not identically
+  zero**. Query traffic never moves it, but the retirement scan that removes a
+  departing leaf's entries is a real index scan and is counted: `DROP` of a leaf,
+  `NO INHERIT`, and `VACUUM FULL`/`CLUSTER` of a leaf each add 1. `TRUNCATE` of a
+  leaf does not.
+
+Neither fact changes the advice, but both change what a monitoring rule can
+assert. Written up in [`docs/ops/monitoring-spanning-indexes.md`](../ops/monitoring-spanning-indexes.md),
+with the measurements.
 
 ### 3.11 The self-heal pathology — a warning owed to consumers
 
@@ -357,8 +375,13 @@ individual bugs:
    the argument for the suite: it is the one finding that the best available
    check certified as healthy.
 3. ~~**The `NO INHERIT` counterpart** (3.4).~~ **Done in 0.2.9.**
-4. **Operator-facing documentation** of 3.10 and 3.11, where someone reading a
-   dashboard will meet it.
+4. ~~**Operator-facing documentation** of 3.10 and 3.11, where someone reading a
+   dashboard will meet it.~~ **Done** —
+   [`docs/ops/monitoring-spanning-indexes.md`](../ops/monitoring-spanning-indexes.md).
+   Writing it corrected 3.10's own claim (see there) and produced the two
+   recipes that were missing: the full-index live-entry count, and the warning
+   that `bt_page_items(idx, 1)` reads a single page — it reported 262 entries for
+   an index of 80,000 rows, which reads as catastrophic loss and is nothing.
 5. **Finish the command-surface sweep.** 3.6 came from asking of each command
    what it does to a spanning index. Covered so far: `REINDEX` (all forms),
    `CREATE INDEX`, `DROP INDEX` (incl. `CONCURRENTLY`), `CLUSTER`, `VACUUM FULL`

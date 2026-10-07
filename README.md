@@ -410,6 +410,16 @@ This is validated end-to-end (a live master→replica→rebuild drill, and the
 `031_spanning` TAP test). Full runbook, including the restore recipe and
 monitoring, in [`docs/disaster-recovery.md`](./docs/disaster-recovery.md).
 
+## Running one in production
+
+Ordinary index monitoring draws the wrong conclusion about a spanning index in
+three separate ways — it looks unused, the default `amcheck` call passes on one
+that is completely empty, and a `CONCURRENTLY` reindex sweep skips it. What to
+watch, what the numbers mean, and the verification queries are in
+[`docs/ops/monitoring-spanning-indexes.md`](./docs/ops/monitoring-spanning-indexes.md).
+Moving a cluster to a newer build is
+[`docs/ops/upgrading-a-data-directory.md`](./docs/ops/upgrading-a-data-directory.md).
+
 ## Tracking upstream
 
 This repo keeps `postgres/postgres` as the `upstream` remote. To move onto a
