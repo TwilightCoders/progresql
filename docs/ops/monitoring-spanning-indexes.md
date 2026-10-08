@@ -5,10 +5,8 @@ on. Each one leads a reasonable operator to a wrong conclusion, and two of them
 have already caused damage in production. This page is what to watch, what the
 numbers mean, and what not to do.
 
-Everything below was measured on a build of the current `progresql-c1` branch,
-which reports `progresql_version() = 0.2.9` plus the fixes listed under
-*Unreleased* in `CHANGELOG.md`. Where behaviour depends on which of those a
-cluster has, it says so.
+Everything below was measured on 0.2.10 (`SELECT progresql_version()`). Where
+behaviour differs on an earlier release, it says so.
 
 ## 1. It is never read by a query, so scan counts do not mean what they usually do
 
@@ -97,8 +95,8 @@ Two traps:
   gone, amcheck verifies it the ordinary way — against the root's own, usually
   empty, heap — and passes. `pg_index_is_global` flipping to false is therefore
   worth watching in its own right. (The one operation that did that,
-  `REINDEX ... CONCURRENTLY`, is refused by the *Unreleased* fixes in
-  `CHANGELOG.md`; on 0.2.9 and earlier it is not.)
+  `REINDEX ... CONCURRENTLY`, is refused as of 0.2.10; on 0.2.9 and earlier it
+  is not.)
 
 ## 4. Cross-checking entries against rows
 
@@ -177,20 +175,19 @@ sweep never rebuilds your spanning indexes.** If a maintenance job uses
 `REINDEX INDEX` without it, and the job should not treat its own success as
 covering them.
 
-The skip-with-a-warning behaviour is one of the *Unreleased* fixes in
-`CHANGELOG.md`. **On 0.2.9 and earlier these forms did not skip** — they rebuilt
-the index as an ordinary unique index on `(key, tableoid)`, empty and marked
-valid, with its whole `pg_index_partition` map deleted, and reported success. If a
-cluster on such a build has ever run a concurrent reindex sweep, check
-`pg_index_is_global` and §3 rather than assuming.
+The skip-with-a-warning behaviour is new in 0.2.10. **On 0.2.9 and earlier these
+forms did not skip** — they rebuilt the index as an ordinary unique index on
+`(key, tableoid)`, empty and marked valid, with its whole `pg_index_partition` map
+deleted, and reported success. If a cluster on such a build has ever run a
+concurrent reindex sweep, check `pg_index_is_global` and §3 rather than assuming.
 
 ## 7. One persistence per hierarchy
 
 A spanning index and every table it covers must be logged or unlogged together.
 The operations that would split them (`SET LOGGED`/`UNLOGGED` on a covered table,
-or joining one of the opposite persistence) are refused by the *Unreleased* fixes
-in `CHANGELOG.md`. The reason, which still matters on an earlier build: an unlogged index over logged leaves is truncated
-by crash recovery while the leaves keep every row, leaving the index empty with
+or joining one of the opposite persistence) are refused as of 0.2.10. The reason,
+which still matters on an earlier build: an unlogged index over logged leaves is
+truncated by crash recovery while the leaves keep every row, leaving the index empty with
 its map and marker intact and uniqueness unenforced. `heapallindexed` reports it;
 nothing else does.
 
