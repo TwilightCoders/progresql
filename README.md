@@ -345,15 +345,17 @@ partition tree (`tablecmds.c`, `index.c`, `heap.c`):
 ## What changed vs. mainline
 
 A focused diff on top of `REL_18_STABLE`
-(`git diff upstream/REL_18_STABLE..progresql-18`):
+(`git diff upstream/REL_18_STABLE..progresql-c1`).  The logic lives in files the
+fork owns; stock files carry short, guarded calls into them.
 
 | Area | Files | Why |
 |------|-------|-----|
-| Catalog | `catalog/pg_index.h` (`indnuniqatts`), `catalog/pg_index_partition.{h,c}` ((index,partseq)→partition map), `catalog/pg_spanning_drainq.{h,c}` (deferred-vacuum queue), `catversion.h`, `catalog/index.c`, `catalog/heap.c` | New index metadata; partseq allocation/resolution; drain queue; build / reindex / drop hooks; int4 discriminator stamp |
-| Index AM (nbtree) | `access/nbtree/nbtinsert.c`, `nbtree.c`, `nbtsort.c`, `access/index/genam.c`, `indexam.c` | Cross-partition uniqueness check; build over partitions; coalesced multi-partseq drain; skip heap-probing pre-split deletion; key-description |
-| Commands / GUC | `commands/indexcmds.c`, `commands/tablecmds.c`, `commands/vacuum.c`, `parser/gram.y`, `parser/parse_utilcmd.c`, `utils/misc/guc_tables.c` | `GLOBAL` syntax; spanning-index creation / propagation; DROP / DETACH / ATTACH / REINDEX; `spanning_defer_vacuum` GUC |
-| Executor | `executor/execIndexing.c`, `executor/nodeModifyTable.c`, `nodes/execnodes.h` | Per-row insert hook + per-statement cache; UPDATE handling |
-| VACUUM / autovacuum | `access/heap/vacuumlazy.c`, `postmaster/autovacuum.c`, `utils/cache/relcache.c` | Deferred enqueue + coalesced drain + `pg_drain_spanning_index()`; autovacuum drain work item; HOT-blocking spanning keys on leaves |
+| Fork-owned | `access/spanning/` (`spanning_ddl.c`, `spanning_exec.c`, `spanning_lock.c`, `spanning_relcache.c`, `spanning_vacuum.c`), `access/spanning.h`, `catalog/pg_index_partition.{h,c}`, `catalog/pg_spanning_drainq.{h,c}`, `catalog/pg_spanning_seq.{h,c}` | Hierarchy membership and backfill; executor maintenance; the value lock and leaf probe; leaf VACUUM and the coalesced drain; the partseq map, counter and drain queue |
+| Catalog | `catalog/pg_index.h` (`indnuniqatts`), `catversion.h`, `catalog/index.c`, `catalog/heap.c` | New index metadata; build / reindex / drop hooks; partseq column shape |
+| Index AM (nbtree) | `access/nbtree/nbtinsert.c`, `nbtree.c`, `nbtsort.c`, `nbtpage.c`, `access/index/genam.c`, `indexam.c` | Value lock and user-key descent in `_bt_doinsert`; partseq-gated bulk delete; empty build spool; no heap-probing pre-split deletion |
+| Commands / GUC | `commands/indexcmds.c`, `commands/tablecmds.c`, `commands/cluster.c`, `parser/gram.y`, `parser/parse_utilcmd.c`, `utils/misc/guc_tables.c` | `GLOBAL` syntax; creation; ATTACH / DETACH / INHERIT / NO INHERIT / TRUNCATE / rewrite / REINDEX hooks; `spanning_defer_vacuum` GUC |
+| Executor | `executor/execIndexing.c`, `executor/nodeModifyTable.c`, `executor/execReplication.c`, `commands/copyfrom.c`, `nodes/execnodes.h` | Per-row maintenance on every write path; per-statement cache |
+| VACUUM / autovacuum | `access/heap/vacuumlazy.c`, `postmaster/autovacuum.c`, `utils/cache/relcache.c` | Two-pass gate and calls into `spanning_vacuum.c`; autovacuum drain work item; HOT-blocking spanning keys on leaves |
 | Dump / restore | `utils/adt/ruleutils.c`, `bin/pg_dump/pg_dump.{c,h}` | Clip discriminator + emit `GLOBAL` so dumps replay as spanning indexes |
 | Planner | `optimizer/util/plancat.c` | Hide spanning indexes from path generation |
 | Tests | `src/test/regress/{sql,expected}/progresql*`, `parallel_schedule` | Feature, DDL lifecycle, partseq, GLOBAL, HOT, vacuum collision, OID reuse, drain, dump round-trip |
@@ -361,11 +363,12 @@ A focused diff on top of `REL_18_STABLE`
 ## Status
 
 - Based on **PostgreSQL 18** (`REL_18_STABLE`).
-- **243/243** core regression tests pass, including the ProgreSQL suites
+- **248/248** core regression tests pass, including the ProgreSQL suites
   (`progresql`, `progresql_ddl`, `progresql_partseq`, `progresql_global`,
   `progresql_hot`, `progresql_vacuum_collision`, `progresql_oid_reuse`,
   `progresql_concurrency`, `progresql_drain`, `progresql_fk`, `progresql_inherit`,
-  `progresql_dumpdef`), plus **122/122** isolation tests.
+  `progresql_dumpdef`, `progresql_invariants`, and others), plus **124/124**
+  isolation tests.
 - **TAP**: `recovery/049_spanning_crash` (crash recovery, 17/17) and
   `subscription/036_spanning` (logical replication, 7/7) pass, with inheritance
   variants `recovery/050_spanning_inherit_crash` and

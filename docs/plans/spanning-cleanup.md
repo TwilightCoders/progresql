@@ -2,7 +2,13 @@
 
 A pass over the fork's own diff (`git diff ac3b97db380a..HEAD`, the merge-base with
 upstream `REL_18_STABLE`) for cleaner ways to do what it already does. Behaviour is
-unchanged unless an item says otherwise. Each phase lands on a green seven-suite gate.
+unchanged unless an item says otherwise. Each phase landed on a green seven-suite
+gate.
+
+**Status: done.** Changed lines in stock files went from 4,148 (0.2.10) to 1,853,
+across 51 stock files instead of 54; the logic moved into fork-owned files (3,280
+to 4,076 lines), and the whole footprint shrank by about 1,500 lines.  The pass
+also found four defects, listed below with their fixes.
 
 ## Phase 1 — comments, cruft, test redundancy (no code behaviour)
 
@@ -61,7 +67,7 @@ unchanged unless an item says otherwise. Each phase lands on a green seven-suite
 
 ## Defects found during the pass
 
-Each is reproduced on 0.2.10 and fixed in its own commit with a regression test.
+Each is reproduced on 0.2.10 and fixed with a regression test.
 
 1. **`VACUUM` of an inheritance root that holds its own rows deletes children's
    entries.** The root's own spanning index is in its index list, so stock
@@ -76,12 +82,14 @@ Each is reproduced on 0.2.10 and fixed in its own commit with a regression test.
    gated on `relispartition`, the declarative-only proxy. The child's stale entries
    then point past its new end of file: the next insert in the tree fails with
    `could not read blocks 0..0`, and refilling the child reports false duplicates.
+4. **`DETACH ... CONCURRENTLY` left the partition's entries unretired.** The ancestor
+   walk skips detach-pending links, so the final step found no spanning index.
+   Uniqueness was unaffected; the entries were dead weight until a rebuild.
 
 ## Not taken here (behaviour or catalog changes)
 
 - Dropping the write-only `pg_spanning_drainq.sdq_ndead` / `sdq_enqueue_xid`
   columns: needs a catalog-version bump.
-- Fork `pg_dump` against a stock PostgreSQL 18 server: it selects
-  `indnuniqatts`, which stock lacks, so it fails. A fix is a behaviour change.
-- `pg_upgrade` spanning branch omits the temp-namespace exclusions the stock branch
-  has.
+- Merging the crash-recovery and logical-replication TAP pairs (`049`/`050`,
+  `036`/`037`): each pair runs separate clusters for the declarative and
+  inheritance cases; folding them saves a cluster cycle but couples the cases.
