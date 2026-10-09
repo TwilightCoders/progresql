@@ -18,10 +18,6 @@
  * TID (the durable analogue of how DETACH retires a partition).  Never-reuse is
  * what makes spanning indexes survive OID reuse and pg_upgrade.
  *
- * At this point the catalog is defined but not yet populated or consulted by
- * any code path; allocation (writer) and resolution (reader) are added in
- * later increments of the C1 work.
- *
  * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *

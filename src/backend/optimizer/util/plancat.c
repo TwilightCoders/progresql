@@ -284,12 +284,10 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 			}
 
 			/*
-			 * Skip ProgreSQL spanning indexes: RELKIND_INDEX btrees on
-			 * partitioned roots whose key is (user_cols..., tableoid).  They
-			 * exist only for cross-partition DML uniqueness enforcement.  The
-			 * planner cannot scan the partitioned root directly (no storage),
-			 * and the appended tableoid column makes the key shape useless
-			 * for query optimization, so they are invisible to plan time.
+			 * Skip ProgreSQL spanning indexes, whose key is (user_cols...,
+			 * partseq).  They exist only to enforce uniqueness across a
+			 * hierarchy: their entries point at rows in other relations, so
+			 * they can never serve a scan of this one.
 			 */
 			if (IndexFormIsSpanning(index))
 			{

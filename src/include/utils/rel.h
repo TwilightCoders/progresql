@@ -166,18 +166,8 @@ typedef struct RelationData
 	Bitmapset  *rd_summarizedattr;	/* cols indexed by summarizing indexes */
 
 	/*
-	 * ProgreSQL: cached predicate -- is this a leaf partition with a spanning
-	 * (GLOBAL) index on an ancestor root?  Lazily computed by
-	 * RelationHasSpanningAncestor and reset with the other relcache-derived
-	 * caches in RelationClearRelation.  Spanning-index BUILD/ATTACH explicitly
-	 * invalidate the leaf relcaches (#42), so a newly-added index is tracked
-	 * promptly.  A spanning-index DROP does NOT invalidate the leaves, so a
-	 * stale "true" may linger until the leaf relcache is invalidated for some
-	 * other reason -- which is fail-safe: the per-insert maintenance hook
-	 * re-resolves the ancestor/index set every statement and early-outs when
-	 * none remains, so a stale "true" only costs that re-resolution and can
-	 * never lose enforcement.  Lets the hook early-out without a catalog walk
-	 * on tables that use no spanning index -- the common "do no harm" case.
+	 * ProgreSQL: cached answer of RelationHasSpanningAncestor (see
+	 * spanning_relcache.c for its invalidation contract).
 	 */
 	bool		rd_progresql_spanning_leaf;			/* cached answer */
 	bool		rd_progresql_spanning_leaf_valid;	/* is the answer computed? */
@@ -556,7 +546,7 @@ typedef struct ViewOptions
  * IndexRelationGetNumberOfUniqueAttributes - number of key columns that
  * participate in the unique constraint.  For normal indexes this equals
  * the key-attr count; for ProgreSQL spanning indexes it is one less
- * (the last key column is the child-relation OID, not part of uniqueness).
+ * (the last key column is the partseq discriminator, not part of uniqueness).
  */
 #define IndexRelationGetNumberOfUniqueAttributes(indexrelation) \
 	((indexrelation)->rd_index->indnuniqatts > 0 ? \

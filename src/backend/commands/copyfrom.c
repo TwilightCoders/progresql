@@ -563,13 +563,9 @@ CopyMultiInsertBufferFlush(CopyMultiInsertInfo *miinfo,
 		for (i = 0; i < nused; i++)
 		{
 			/*
-			 * ProgreSQL: maintain any spanning (GLOBAL) indexes on the
-			 * partitioned root for this leaf's row.  This must run independently
-			 * of the leaf's own indexes -- a spanning leaf typically has NO local
-			 * indexes, so the ri_NumIndices branch below is skipped, and COPY
-			 * would otherwise bypass cross-partition uniqueness enforcement
-			 * entirely (heap row written, no spanning entry).  Done first so a
-			 * cross-partition conflict errors before AFTER ROW triggers fire.
+			 * ProgreSQL: maintain spanning indexes covering this leaf, first,
+			 * so a conflict errors before AFTER ROW triggers fire.  Not gated
+			 * on ri_NumIndices: a leaf often has no index of its own.
 			 */
 			if (RelationHasSpanningAncestor(resultRelInfo->ri_RelationDesc))
 				ExecInsertSpanningIndexTuples(buffer->slots[i],
@@ -1453,13 +1449,7 @@ CopyFrom(CopyFromState cstate)
 																   NIL,
 																   false);
 
-						/*
-						 * ProgreSQL: maintain spanning (GLOBAL) indexes on the
-						 * partitioned root for this leaf's row.  Independent of
-						 * the leaf's own indexes (a spanning leaf usually has
-						 * none); without this, plain (non-batched) COPY would
-						 * bypass cross-partition uniqueness enforcement.
-						 */
+						/* ProgreSQL: as in CopyMultiInsertBufferFlush */
 						if (RelationHasSpanningAncestor(resultRelInfo->ri_RelationDesc))
 							ExecInsertSpanningIndexTuples(myslot, &myslot->tts_tid,
 														  resultRelInfo->ri_RelationDesc,

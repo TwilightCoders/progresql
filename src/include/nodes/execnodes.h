@@ -198,7 +198,7 @@ typedef struct IndexInfo
 	/*
 	 * Number of key columns that participate in uniqueness; 0 means all of
 	 * them.  ProgreSQL spanning indexes set this to ii_NumIndexKeyAttrs-1 to
-	 * exclude the appended tableoid disambiguation column.
+	 * exclude the trailing partseq discriminator column.
 	 */
 	int			ii_NumUniqKeyAtts;
 	AttrNumber	ii_IndexAttrNumbers[INDEX_MAX_KEYS];
@@ -775,9 +775,9 @@ typedef struct EState
 	/*
 	 * ProgreSQL spanning-index per-partition cache: hash from leaf partition
 	 * Oid to a precomputed list of spanning indexes and their parents that
-	 * must be updated for inserts into that partition.  Avoids per-row
-	 * get_partition_ancestors / table_open / index_open / BuildIndexInfo
-	 * during INSERT/UPDATE propagation.  Built lazily on first hit, released
+	 * must be updated for inserts into that partition.  Avoids a per-row
+	 * ancestor walk, table_open, index_open and BuildIndexInfo during
+	 * INSERT/UPDATE propagation.  Built lazily on first hit, released
 	 * by FreeExecutorState.
 	 */
 	HTAB	   *es_progresql_partition_cache;

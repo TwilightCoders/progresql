@@ -42,10 +42,14 @@
 #include "postgres.h"
 
 #include "access/itup.h"
+#include "access/table.h"
+#include "access/tableam.h"
 #include "access/tupdesc.h"
+#include "catalog/pg_index_partition.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "storage/lmgr.h"
 #include "storage/lock.h"
 #include "utils/rel.h"
 #include "utils/typcache.h"
@@ -130,4 +134,72 @@ void
 SpanningUnlockUserKey(const LOCKTAG *locktag)
 {
 	LockRelease(locktag, ExclusiveLock, false);
+}
+
+/*
+ * SpanningIndexFetchTupleCheck
+ *		The spanning counterpart of table_index_fetch_tuple_check, used by
+ *		_bt_check_unique: probe the leaf heap that a spanning index entry
+ *		points into, which its trailing partseq names.
+ *
+ * Probing another inserter's entry (retryRelid != NULL), the leaf's
+ * AccessShareLock is taken CONDITIONALLY, because the caller holds a leaf
+ * buffer content lock and must not wait on a heavyweight lock under it.  If
+ * the lock is unavailable (a concurrent DROP or DETACH of that leaf holds it),
+ * *retryRelid is set and false returned; the caller releases its buffers and
+ * the value lock, takes the leaf lock in the right order, and starts over.
+ *
+ * An entry whose partseq no longer resolves belongs to a departed leaf whose
+ * entries are not yet retired.  It enforces nothing and is not a conflict.  It
+ * is not marked LP_DEAD here either: an uncommitted DETACH in this very
+ * transaction could still roll back, so the departure's own pre-commit
+ * retirement marks it once that commits.
+ *
+ * Checking the inserter's own entry (retryRelid == NULL), the leaf is the one
+ * being written and is already locked; one that cannot be found is treated as
+ * live, so the conflict is reported.
+ */
+bool
+SpanningIndexFetchTupleCheck(Relation indexRel, IndexTuple itup,
+							 ItemPointer tid, Snapshot snapshot,
+							 bool *all_dead, Oid *retryRelid)
+{
+	bool		self = (retryRelid == NULL);
+	bool		isnull;
+	Datum		partseq;
+	Oid			leafOid = InvalidOid;
+	Relation	leafRel;
+	bool		found;
+
+	if (all_dead)
+		*all_dead = false;
+
+	partseq = index_getattr(itup, IndexRelationGetNumberOfKeyAttributes(indexRel),
+							RelationGetDescr(indexRel), &isnull);
+	if (!isnull)
+		leafOid = SpanningResolvePartseqRelid(indexRel, DatumGetInt32(partseq));
+	if (!OidIsValid(leafOid))
+		return self;
+
+	if (self)
+		leafRel = try_table_open(leafOid, NoLock);
+	else if (ConditionalLockRelationOid(leafOid, AccessShareLock))
+	{
+		leafRel = try_table_open(leafOid, NoLock);
+		if (leafRel == NULL)
+			UnlockRelationOid(leafOid, AccessShareLock);
+	}
+	else
+	{
+		*retryRelid = leafOid;
+		return false;
+	}
+
+	if (leafRel == NULL)
+		return self;
+
+	found = table_index_fetch_tuple_check(leafRel, tid, snapshot, all_dead);
+	table_close(leafRel, self ? NoLock : AccessShareLock);
+
+	return found;
 }

@@ -5,9 +5,10 @@
  *	  unique indexes.
  *
  * Holds the per-statement partition cache and ExecInsertSpanningIndexTuples,
- * the hook nodeModifyTable calls after a leaf insert / in-partition update to
- * maintain the root's spanning index.  Kept out of execIndexing.c so the
- * incision into the core executor stays a thin call plus one EState field.
+ * which every write path (INSERT, cold UPDATE, COPY, logical apply) calls to
+ * give a new leaf tuple its entries in the spanning indexes above it.  Kept
+ * out of execIndexing.c so each incision into the executor stays a thin call
+ * plus one EState field.
  *
  * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -23,16 +24,10 @@
 #include "access/relscan.h"
 #include "access/table.h"
 #include "access/tableam.h"
-#include "access/xact.h"
 #include "catalog/index.h"
-#include "catalog/partition.h"
 #include "catalog/pg_index_partition.h"
 #include "executor/executor.h"
-#include "nodes/nodeFuncs.h"
-#include "storage/lmgr.h"
-#include "utils/lsyscache.h"
-#include "utils/multirangetypes.h"
-#include "utils/rangetypes.h"
+#include "replication/conflict.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -47,12 +42,8 @@
  * IndexInfo per spanning index.  The cache is built lazily on the first
  * tuple landing in a given partition and torn down by FreeExecutorState.
  *
- * Without this cache, every inserted tuple paid for: a pg_inherits scan
- * (get_partition_ancestors), a relcache lookup + lock acquire on each
- * ancestor, RelationGetIndexList, and an index_open + BuildIndexInfo +
- * index_close for *every* index on every ancestor (not just spanning ones).
- * For a deeply partitioned table with several non-spanning indexes per root,
- * that is 100s of relcache/lock-manager hits per row.
+ * Without it, every inserted tuple would pay for an ancestor walk, a lock on
+ * each ancestor, and an index_open plus BuildIndexInfo per spanning index.
  */
 typedef struct ProgresqlSpanningEntry
 {
@@ -70,18 +61,16 @@ typedef struct ProgresqlSpanningEntry
 typedef struct ProgresqlPartitionCacheEntry
 {
 	Oid			partOid;		/* hash key */
-	int			nEntries;
-	ProgresqlSpanningEntry *entries;
+	List	   *entries;		/* of ProgresqlSpanningEntry * */
 } ProgresqlPartitionCacheEntry;
 
 static ProgresqlPartitionCacheEntry *
 progresql_build_partition_cache_entry(EState *estate, Relation partition)
 {
 	ProgresqlPartitionCacheEntry *pe;
+	Oid			partOid = RelationGetRelid(partition);
 	List	   *ancestors;
-	ListCell   *lc;
 	MemoryContext oldcxt;
-	List	   *entries = NIL;
 	bool		found;
 
 	if (estate->es_progresql_partition_cache == NULL)
@@ -99,13 +88,11 @@ progresql_build_partition_cache_entry(EState *estate, Relation partition)
 
 	pe = (ProgresqlPartitionCacheEntry *)
 		hash_search(estate->es_progresql_partition_cache,
-					&RelationGetRelid(partition),
-					HASH_ENTER, &found);
+					&partOid, HASH_ENTER, &found);
 	if (found)
 		return pe;
 
-	pe->nEntries = 0;
-	pe->entries = NULL;
+	pe->entries = NIL;
 
 	oldcxt = MemoryContextSwitchTo(estate->es_query_cxt);
 
@@ -117,35 +104,22 @@ progresql_build_partition_cache_entry(EState *estate, Relation partition)
 	 * (its own partseq), so it must be maintained here too -- not just leaves
 	 * under an ancestor.
 	 */
-	ancestors = lcons_oid(RelationGetRelid(partition),
-						  progresql_spanning_ancestors(RelationGetRelid(partition)));
-	foreach(lc, ancestors)
+	ancestors = lcons_oid(partOid, progresql_spanning_ancestors(partOid));
+	foreach_oid(parentOid, ancestors)
 	{
-		Oid			parentOid = lfirst_oid(lc);
-		Relation	parentRel;
-		List	   *indexoidlist;
-		ListCell   *il;
+		Relation	parentRel = table_open(parentOid, AccessShareLock);
+		List	   *indexoidlist = RelationGetIndexList(parentRel);
 
-		parentRel = table_open(parentOid, AccessShareLock);
-		indexoidlist = RelationGetIndexList(parentRel);
-
-		foreach(il, indexoidlist)
+		foreach_oid(indexOid, indexoidlist)
 		{
-			Oid			indexOid = lfirst_oid(il);
-			Relation	indexRel;
 			ProgresqlSpanningEntry *se;
 
-			indexRel = index_open(indexOid, RowExclusiveLock);
-			if (!RelationIsSpanning(indexRel))
-			{
-				index_close(indexRel, RowExclusiveLock);
+			if (!RelidIsSpanningIndex(indexOid))
 				continue;
-			}
 
-			se = (ProgresqlSpanningEntry *)
-				palloc(sizeof(ProgresqlSpanningEntry));
-			se->indexRel = indexRel;
-			se->indexInfo = BuildIndexInfo(indexRel);
+			se = palloc_object(ProgresqlSpanningEntry);
+			se->indexRel = index_open(indexOid, RowExclusiveLock);
+			se->indexInfo = BuildIndexInfo(se->indexRel);
 			se->discrimKeyPos = se->indexInfo->ii_NumIndexKeyAttrs - 1;
 
 			/*
@@ -165,46 +139,26 @@ progresql_build_partition_cache_entry(EState *estate, Relation partition)
 					   se->indexInfo->ii_NumIndexKeyAttrs * sizeof(AttrNumber));
 				spanning_remap_keyatts_to_leaf(se->indexInfo, rootKeyAtts,
 											   se->indexInfo->ii_Predicate,
-											   parentOid,
-											   RelationGetRelid(partition));
+											   parentOid, partOid);
 			}
 			/*
 			 * Stamp the entry with this partition's index-local partseq; the
 			 * write path below stores it as the trailing discriminator key.
 			 */
-			se->partseq = SpanningLookupPartseqByRelid(indexRel,
-													  RelationGetRelid(partition));
+			se->partseq = SpanningLookupPartseqByRelid(se->indexRel, partOid);
 			/*
 			 * Take an independent table_open for each entry so cleanup can
 			 * pair each open with a close.  Lock-manager fast path makes
 			 * repeat opens of the same OID effectively free.
 			 */
 			se->parentRel = table_open(parentOid, AccessShareLock);
-			entries = lappend(entries, se);
+			pe->entries = lappend(pe->entries, se);
 		}
 
 		list_free(indexoidlist);
 		table_close(parentRel, AccessShareLock);
 	}
 	list_free(ancestors);
-
-	pe->nEntries = list_length(entries);
-	if (pe->nEntries > 0)
-	{
-		int			i = 0;
-		ListCell   *lc2;
-
-		pe->entries = (ProgresqlSpanningEntry *)
-			palloc(sizeof(ProgresqlSpanningEntry) * pe->nEntries);
-		foreach(lc2, entries)
-		{
-			ProgresqlSpanningEntry *src = (ProgresqlSpanningEntry *) lfirst(lc2);
-
-			pe->entries[i++] = *src;
-			pfree(src);
-		}
-		list_free(entries);
-	}
 
 	MemoryContextSwitchTo(oldcxt);
 	return pe;
@@ -222,14 +176,10 @@ ProgresqlReleasePartitionCache(EState *estate)
 	hash_seq_init(&scan, estate->es_progresql_partition_cache);
 	while ((pe = hash_seq_search(&scan)) != NULL)
 	{
-		for (int i = 0; i < pe->nEntries; i++)
+		foreach_ptr(ProgresqlSpanningEntry, se, pe->entries)
 		{
-			ProgresqlSpanningEntry *se = &pe->entries[i];
-
-			if (se->indexRel)
-				index_close(se->indexRel, RowExclusiveLock);
-			if (se->parentRel)
-				table_close(se->parentRel, AccessShareLock);
+			index_close(se->indexRel, RowExclusiveLock);
+			table_close(se->parentRel, AccessShareLock);
 		}
 	}
 
@@ -253,7 +203,7 @@ ProgresqlReleasePartitionCache(EState *estate)
  * The caller's ecxt_scantuple is saved and restored: this runs inside another
  * node's index-maintenance work, and clobbering it would corrupt that.
  */
-bool
+static bool
 spanning_index_predicate_holds(IndexInfo *idxInfo, TupleTableSlot *slot,
 							   EState *estate)
 {
@@ -279,10 +229,34 @@ spanning_index_predicate_holds(IndexInfo *idxInfo, TupleTableSlot *slot,
 }
 
 /*
+ * spanning_form_entry
+ *		Form the spanning index entry for the leaf tuple in slot: its user-key
+ *		columns plus the leaf's partseq.  Returns false if a partial index's
+ *		predicate rejects the row, which then takes no entry.
+ */
+static bool
+spanning_form_entry(ProgresqlSpanningEntry *se, TupleTableSlot *slot,
+					EState *estate, Datum *values, bool *isnull)
+{
+	if (!spanning_index_predicate_holds(se->indexInfo, slot, estate))
+		return false;
+
+	FormIndexDatum(se->indexInfo, slot, estate, values, isnull);
+
+	/* Every covered leaf is mapped when the index is built or it joins. */
+	if (se->partseq < 0)
+		elog(ERROR, "spanning index \"%s\" has no partseq for relation %u",
+			 RelationGetRelationName(se->indexRel), slot->tts_tableOid);
+	values[se->discrimKeyPos] = Int32GetDatum(se->partseq);
+	isnull[se->discrimKeyPos] = false;
+	return true;
+}
+
+/*
  * ExecInsertSpanningIndexTuples
  *
- * Insert an entry for the given tuple into every ProgreSQL spanning index on
- * the partitioned root above this leaf partition.
+ * Insert an entry for the given tuple into every spanning index covering
+ * partition.  Callers gate on RelationHasSpanningAncestor(partition).
  *
  * Callers invoke this exactly where a leaf-local index would receive a new
  * entry for a new physical tuple version: on INSERT, and on a COLD (non-HOT)
@@ -291,11 +265,6 @@ spanning_index_predicate_holds(IndexInfo *idxInfo, TupleTableSlot *slot,
  * original root TID to the live tuple, and inserting a duplicate-key entry would
  * self-conflict.  (Spanning-key changes are forced cold via HOT-blocking on
  * leaves, so they too arrive here as cold updates.)
- *
- * slot       - the just-inserted/updated tuple slot (in the partition)
- * tupleid    - the physical TID of the new tuple in the partition
- * partition  - the leaf partition relation
- * estate     - executor estate
  */
 void
 ExecInsertSpanningIndexTuples(TupleTableSlot *slot,
@@ -304,57 +273,16 @@ ExecInsertSpanningIndexTuples(TupleTableSlot *slot,
 							   EState *estate)
 {
 	ProgresqlPartitionCacheEntry *pe;
-	Oid			partOid = RelationGetRelid(partition);
 	Datum		values[INDEX_MAX_KEYS];
 	bool		isnull[INDEX_MAX_KEYS];
 
-	/*
-	 * Fast path for the do-no-harm case: a leaf with no spanning index on any
-	 * ancestor has nothing to maintain.  RelationHasSpanningAncestor is a cached
-	 * relcache predicate (reset on relcache rebuild, which a spanning-index
-	 * add/drop triggers -- #42), so this is a single field read after the first
-	 * call per backend.  It avoids building the per-statement partition cache
-	 * entry -- whose miss path does get_partition_ancestors + table_open(root) +
-	 * a pg_index walk -- for every inserted row of an ordinary partitioned
-	 * table (each single-row INSERT statement is a fresh estate -> cache miss).
-	 */
-	if (!RelationHasSpanningAncestor(partition))
-		return;
-
 	pe = progresql_build_partition_cache_entry(estate, partition);
-	if (pe->nEntries == 0)
-		return;
-
-	for (int i = 0; i < pe->nEntries; i++)
+	foreach_ptr(ProgresqlSpanningEntry, se, pe->entries)
 	{
-		ProgresqlSpanningEntry *se = &pe->entries[i];
-
-		/* a partial index takes no entry for a row its predicate rejects */
-		if (!spanning_index_predicate_holds(se->indexInfo, slot, estate))
-			continue;
-
-		FormIndexDatum(se->indexInfo, slot, estate, values, isnull);
-
-		/*
-		 * Override the trailing discriminator column with this partition's
-		 * index-local partseq (resolved when the cache entry was built).  A
-		 * negative value means the partition was never mapped, which should be
-		 * impossible once the spanning index is built/backfilled.
-		 */
-		if (se->partseq < 0)
-			elog(ERROR, "spanning index \"%s\" has no partseq for partition %u",
-				 RelationGetRelationName(se->indexRel), partOid);
-		values[se->discrimKeyPos] = Int32GetDatum(se->partseq);
-		isnull[se->discrimKeyPos] = false;
-
-		index_insert(se->indexRel,
-					 values,
-					 isnull,
-					 tupleid,
-					 se->parentRel,
-					 UNIQUE_CHECK_YES,
-					 false,
-					 se->indexInfo);
+		if (spanning_form_entry(se, slot, estate, values, isnull))
+			index_insert(se->indexRel, values, isnull, tupleid,
+						 se->parentRel, UNIQUE_CHECK_YES, false,
+						 se->indexInfo);
 	}
 }
 
@@ -472,70 +400,51 @@ spanning_probe_conflict(ProgresqlSpanningEntry *se, EState *estate,
 
 /*
  * ExecInsertSpanningIndexTuplesApply
- *		See access/spanning.h.
+ *		The logical-replication apply path's ExecInsertSpanningIndexTuples.
+ *
+ * A cross-partition conflict is reported through conflict detection
+ * (CT_INSERT_EXISTS / CT_UPDATE_EXISTS), as for an ordinary unique index,
+ * instead of being raised as an opaque, retry-looping apply error.  Each entry
+ * is inserted with UNIQUE_CHECK_PARTIAL, which flags a possible duplicate
+ * without raising or taking the blocking value lock; a flagged one is then
+ * confirmed against the leaf.  searchslot is the old tuple, for an UPDATE.
  */
-bool
-ExecInsertSpanningIndexTuplesApply(TupleTableSlot *slot, ItemPointer tupleid,
-								   Relation partition, EState *estate,
-								   Oid *conflictIndex,
-								   TupleTableSlot **conflictSlot)
+void
+ExecInsertSpanningIndexTuplesApply(ResultRelInfo *resultRelInfo,
+								   TupleTableSlot *slot, EState *estate,
+								   ConflictType type,
+								   TupleTableSlot *searchslot)
 {
 	ProgresqlPartitionCacheEntry *pe;
-	Oid			partOid = RelationGetRelid(partition);
 	Datum		values[INDEX_MAX_KEYS];
 	bool		isnull[INDEX_MAX_KEYS];
 
-	if (!RelationHasSpanningAncestor(partition))
-		return false;
-
-	pe = progresql_build_partition_cache_entry(estate, partition);
-	if (pe->nEntries == 0)
-		return false;
-
-	for (int i = 0; i < pe->nEntries; i++)
+	pe = progresql_build_partition_cache_entry(estate,
+											   resultRelInfo->ri_RelationDesc);
+	foreach_ptr(ProgresqlSpanningEntry, se, pe->entries)
 	{
-		ProgresqlSpanningEntry *se = &pe->entries[i];
-		bool		satisfiesConstraint;
+		TupleTableSlot *cslot;
+		ConflictTupleInfo *conflicttuple;
 
-		/* a partial index takes no entry for a row its predicate rejects */
-		if (!spanning_index_predicate_holds(se->indexInfo, slot, estate))
+		if (!spanning_form_entry(se, slot, estate, values, isnull))
 			continue;
 
-		FormIndexDatum(se->indexInfo, slot, estate, values, isnull);
-
-		if (se->partseq < 0)
-			elog(ERROR, "spanning index \"%s\" has no partseq for partition %u",
-				 RelationGetRelationName(se->indexRel), partOid);
-		values[se->discrimKeyPos] = Int32GetDatum(se->partseq);
-		isnull[se->discrimKeyPos] = false;
-
-		/*
-		 * UNIQUE_CHECK_PARTIAL inserts the entry and reports whether the key is
-		 * unique WITHOUT raising or taking the blocking value lock (see
-		 * nbtinsert.c) -- so a cross-partition conflict can be handed to
-		 * logical-replication conflict detection, classified and resolvable,
-		 * rather than raised as an opaque, retry-looping apply error.
-		 */
-		satisfiesConstraint =
-			index_insert(se->indexRel, values, isnull, tupleid,
+		if (index_insert(se->indexRel, values, isnull, &slot->tts_tid,
 						 se->parentRel, UNIQUE_CHECK_PARTIAL, false,
-						 se->indexInfo);
+						 se->indexInfo))
+			continue;
 
-		if (!satisfiesConstraint)
-		{
-			TupleTableSlot *cslot =
-				spanning_probe_conflict(se, estate, values, isnull,
-										se->partseq, tupleid);
+		cslot = spanning_probe_conflict(se, estate, values, isnull,
+										se->partseq, &slot->tts_tid);
+		if (cslot == NULL)
+			continue;			/* a false alarm; the entry stands */
 
-			if (cslot != NULL)
-			{
-				*conflictIndex = RelationGetRelid(se->indexRel);
-				*conflictSlot = cslot;
-				return true;
-			}
-			/* False alarm from PARTIAL: no live duplicate; the entry stands. */
-		}
+		conflicttuple = palloc0_object(ConflictTupleInfo);
+		conflicttuple->slot = cslot;
+		conflicttuple->indexoid = RelationGetRelid(se->indexRel);
+		GetTupleTransactionInfo(cslot, &conflicttuple->xmin,
+								&conflicttuple->origin, &conflicttuple->ts);
+		ReportApplyConflict(estate, resultRelInfo, ERROR, type,
+							searchslot, slot, list_make1(conflicttuple));
 	}
-
-	return false;
 }

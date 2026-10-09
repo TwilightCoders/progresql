@@ -18,18 +18,14 @@
 #include "access/nbtree.h"
 #include "access/nbtxlog.h"
 #include "access/spanning.h"
-#include "access/table.h"
-#include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xloginsert.h"
-#include "catalog/pg_index_partition.h"
 #include "common/int.h"
 #include "common/pg_prng.h"
 #include "lib/qunique.h"
 #include "miscadmin.h"
 #include "storage/lmgr.h"
 #include "storage/predicate.h"
-#include "utils/rel.h"
 
 /* Minimum tree height for application of fastpath optimization */
 #define BTREE_FASTPATH_MIN_LEVEL	2
@@ -116,7 +112,6 @@ _bt_doinsert(Relation rel, IndexTuple itup,
 	bool		spanning_check = false; /* ProgreSQL: spanning uniqueness path */
 	bool		need_value_lock = false;	/* spanning insert needs the value lock */
 	bool		spanning_locked = false;	/* is the value lock currently held? */
-	int			spanning_saved_keysz = 0;	/* full keysz, while descent is truncated */
 	LOCKTAG		spanning_locktag;
 
 	/* we need an insertion scan key to do our search, so build one */
@@ -148,44 +143,29 @@ _bt_doinsert(Relation rel, IndexTuple itup,
 	}
 
 	/*
-	 * ProgreSQL: a spanning (cross-partition) unique index needs two extra
-	 * things during a uniqueness-checking insert, both because its entries sort
-	 * by (user_cols..., partseq):
+	 * ProgreSQL: a spanning (cross-partition) unique index's entries sort by
+	 * (user_cols..., partseq), which needs two extra steps in a
+	 * uniqueness-checking insert:
 	 *
-	 * 1. Descend the uniqueness CHECK with only the user columns.  Stock btree
-	 *    descends with the scantid omitted so the search lands on the FIRST page
-	 *    the value could be on, and the rightward _bt_check_unique scan then
-	 *    covers the whole equal-key run.  For a spanning index the trailing
-	 *    partseq makes the full key partition-specific, so a descent with the
-	 *    full key can route PAST a live same-user-key entry sitting on a left
-	 *    sibling -- and _bt_check_unique never scans left.  Truncating the
-	 *    descent key to the user columns (done at the search: label below, just
-	 *    around _bt_search_insert, then restored so _bt_check_unique and the
-	 *    insert see the full key) restores the invariant.  Applies to every
-	 *    uniqueness-checking variant, including UNIQUE_CHECK_EXISTING, which also
-	 *    descends and rechecks.
+	 * 1. The uniqueness check descends and compares on the user columns only.
+	 *    The trailing partseq makes the full key partition-specific, so a
+	 *    full-key descent could land PAST a live same-user-key entry on a left
+	 *    sibling, and _bt_check_unique never scans left.  The full key is
+	 *    restored once uniqueness is established, and the insert re-descends
+	 *    with it.
 	 *
-	 * 2. Serialize concurrent inserters of the same user key with a value lock.
-	 *    Two such inserters can target different (user_key, partseq) pages and
-	 *    so never contend on a shared buffer lock; the value lock (keyed on the
-	 *    user columns only) is the cross-partition analogue of the leaf-page
-	 *    write lock stock btree relies on.  Only UNIQUE_CHECK_YES both waits and
-	 *    inserts a new entry, so only it needs the lock; UNIQUE_CHECK_EXISTING
-	 *    inserts nothing (no new conflict marker to protect) and
-	 *    UNIQUE_CHECK_PARTIAL is non-blocking and rechecked later.
-	 *
-	 * The value lock is taken at the search: label BEFORE the first buffer lock
-	 * (ordering invariant: spanning-key value lock -> buffer) and held through
-	 * the check and insert.  Like the leaf-page lock it stands in for, it is
-	 * RELEASED if we must wait on another transaction (the conflicting entry is
-	 * already in the tree and serves as the SnapshotDirty marker meanwhile) and
-	 * re-taken when we retry, so a waiter never holds it across XactLockTableWait
-	 * (which would let it deadlock against the very transaction it waits for).
+	 * 2. Concurrent inserters of the same user key into different partitions
+	 *    target different pages, so the leaf-page write lock described below no
+	 *    longer serializes them.  A value lock keyed on the user columns
+	 *    (spanning_lock.c) takes its place.  It is taken before the first
+	 *    buffer lock, released -- like the buffer lock -- before waiting on
+	 *    another transaction, and held otherwise until the new entry is in the
+	 *    tree.  Only UNIQUE_CHECK_YES both waits and inserts, so only it needs
+	 *    the lock.
 	 */
 	if (checkingunique && RelationIsSpanning(rel))
 	{
 		spanning_check = true;
-		spanning_saved_keysz = itup_key->keysz;
 		need_value_lock = (checkUnique == UNIQUE_CHECK_YES);
 	}
 
@@ -215,15 +195,6 @@ search:
 	 * Find and lock the leaf page that the tuple should be added to by
 	 * searching from the root page.  insertstate.buf will hold a buffer that
 	 * is locked in exclusive mode afterwards.
-	 *
-	 * ProgreSQL: take the spanning value lock here, before _bt_search_insert
-	 * acquires the first buffer lock (ordering: value lock -> buffer), and only
-	 * if not already held (a goto-search retry after waiting re-takes it).  Then
-	 * descend with the user-key prefix only (drop the trailing partseq) so we
-	 * land on the leftmost page of the user-key run -- see the note above.
-	 * Restore the full key immediately afterwards so _bt_check_unique (which
-	 * detects spanning from the full key width and reads the partseq as the last
-	 * key column) and the eventual insert both see the complete key.
 	 */
 	if (need_value_lock && !spanning_locked)
 	{
@@ -233,8 +204,6 @@ search:
 	if (spanning_check)
 		itup_key->keysz = IndexRelationGetNumberOfUniqueAttributes(rel);
 	stack = _bt_search_insert(rel, heapRel, &insertstate);
-	if (spanning_check)
-		itup_key->keysz = spanning_saved_keysz;
 
 	/*
 	 * checkingunique inserts are not allowed to go ahead when two tuples with
@@ -279,53 +248,16 @@ search:
 		Oid			retryPartition;
 
 		xwait = _bt_check_unique(rel, &insertstate, heapRel, checkUnique,
-								 &is_unique, &speculativeToken, &retryPartition);
+								 &is_unique, &speculativeToken,
+								 &retryPartition);
 
-		/*
-		 * ProgreSQL: _bt_check_unique needs a conflicting partition opened that
-		 * it could not lock without blocking under the leaf buffer content lock
-		 * (a concurrent DROP/DETACH holds that partition's AccessExclusiveLock).
-		 * Release the buffer and the spanning value lock -- as the xwait path
-		 * below does -- then take the partition lock here in the correct order
-		 * (heavyweight lock with no buffer content lock held) and re-descend.
-		 * The lock is kept for the rest of the insert so the retry's probe of
-		 * that partition succeeds, guaranteeing forward progress.  This closes
-		 * the lock-ordering inversion with no uniqueness impact: the conflicting
-		 * entry stays in the tree as the SnapshotDirty marker across the retry.
-		 */
-		if (unlikely(OidIsValid(retryPartition)))
-		{
-			_bt_relbuf(rel, insertstate.buf);
-			insertstate.buf = InvalidBuffer;
-
-			if (spanning_locked)
-			{
-				SpanningUnlockUserKey(&spanning_locktag);
-				spanning_locked = false;
-			}
-
-			LockRelationOid(retryPartition, AccessShareLock);
-
-			if (stack)
-				_bt_freestack(stack);
-			goto search;
-		}
-
-		if (unlikely(TransactionIdIsValid(xwait)))
+		if (unlikely(TransactionIdIsValid(xwait) ||
+					 OidIsValid(retryPartition)))
 		{
 			/* Have to wait for the other guy ... */
 			_bt_relbuf(rel, insertstate.buf);
 			insertstate.buf = InvalidBuffer;
 
-			/*
-			 * ProgreSQL: drop the spanning value lock before waiting; it is
-			 * re-taken at the search: label on retry.  The conflicting entry is
-			 * already in the tree and remains the SnapshotDirty marker, so
-			 * releasing it opens no race window -- whereas holding it across
-			 * XactLockTableWait could deadlock against the very transaction we
-			 * wait on, were it to need the same value lock.  Mirrors the buffer
-			 * lock released just above.
-			 */
 			if (spanning_locked)
 			{
 				SpanningUnlockUserKey(&spanning_locktag);
@@ -333,11 +265,17 @@ search:
 			}
 
 			/*
+			 * ProgreSQL: a spanning check that met a leaf it could not lock
+			 * without waiting takes that lock now, with no buffer lock held,
+			 * and keeps it so the retry's probe succeeds.
+			 *
 			 * If it's a speculative insertion, wait for it to finish (ie. to
 			 * go ahead with the insertion, or kill the tuple).  Otherwise
 			 * wait for the transaction to finish as usual.
 			 */
-			if (speculativeToken)
+			if (OidIsValid(retryPartition))
+				LockRelationOid(retryPartition, AccessShareLock);
+			else if (speculativeToken)
 				SpeculativeInsertionWait(xwait, speculativeToken);
 			else
 				XactLockTableWait(xwait, rel, &itup->t_tid, XLTW_InsertIndex);
@@ -353,25 +291,24 @@ search:
 			itup_key->scantid = &itup->t_tid;
 
 		/*
-		 * ProgreSQL: for a spanning index the uniqueness check above ran on the
-		 * leftmost page of the user-key run -- we descended with the user-key
-		 * prefix so the rightward scan would cover the whole run.  That page is
-		 * not necessarily where the full (user_key, partseq) key belongs, and
-		 * the binary-search bounds cached during the check bracket the user-key
-		 * prefix rather than the full key, so they cannot drive
-		 * _bt_findinsertloc.  Release the check page and re-descend with the full
-		 * key (scantid is set now) to position the actual insert.  Uniqueness is
-		 * already established and is protected by the value lock, so the insert
-		 * below proceeds as an ordinary non-unique insert (checkingunique=false).
+		 * ProgreSQL: restore the full spanning key.  The check ran on the first
+		 * page of the user-key run, which need not be where the full key
+		 * belongs, and its cached bounds bracket the user-key prefix, so
+		 * re-descend to position the insert.  Uniqueness is already enforced
+		 * under the value lock, so it inserts as a non-unique insert.
 		 */
-		if (spanning_check && checkUnique != UNIQUE_CHECK_EXISTING)
+		if (spanning_check)
 		{
-			_bt_relbuf(rel, insertstate.buf);
-			insertstate.buf = InvalidBuffer;
-			insertstate.bounds_valid = false;
-			if (stack)
-				_bt_freestack(stack);
-			stack = _bt_search_insert(rel, heapRel, &insertstate);
+			itup_key->keysz = IndexRelationGetNumberOfKeyAttributes(rel);
+			if (checkUnique != UNIQUE_CHECK_EXISTING)
+			{
+				_bt_relbuf(rel, insertstate.buf);
+				insertstate.buf = InvalidBuffer;
+				insertstate.bounds_valid = false;
+				if (stack)
+					_bt_freestack(stack);
+				stack = _bt_search_insert(rel, heapRel, &insertstate);
+			}
 		}
 	}
 
@@ -391,10 +328,7 @@ search:
 		/*
 		 * Do the insertion.  Note that insertstate contains cached binary
 		 * search bounds established within _bt_check_unique when insertion is
-		 * checkingunique.  (ProgreSQL: a spanning insert re-descended with the
-		 * full key just above and carries no reusable bounds, so it inserts as a
-		 * non-unique insert -- uniqueness was already enforced under the value
-		 * lock.)
+		 * checkingunique.
 		 */
 		newitemoff = _bt_findinsertloc(rel, &insertstate,
 									   checkingunique && !spanning_check,
@@ -409,13 +343,7 @@ search:
 		_bt_relbuf(rel, insertstate.buf);
 	}
 
-	/*
-	 * ProgreSQL: release the spanning value lock now that the new entry is
-	 * physically in the tree (it now serves as the SnapshotDirty conflict
-	 * marker for the next inserter of this user key).  This is the only normal
-	 * exit of _bt_doinsert; the conflict-error path raises ERROR and the
-	 * aborting transaction releases the lock for us.
-	 */
+	/* ProgreSQL: the new entry is now the conflict marker */
 	if (spanning_locked)
 		SpanningUnlockUserKey(&spanning_locktag);
 
@@ -575,28 +503,9 @@ _bt_check_unique(Relation rel, BTInsertState insertstate, Relation heapRel,
 	bool		inposting = false;
 	bool		prevalldead = true;
 	int			curposti = 0;
-	int			nuniqs;
-	int			saved_keysz;
-
-	/*
-	 * For ProgreSQL spanning indexes, uniqueness is enforced on fewer columns
-	 * than are stored (the last key column is the child-table OID, used only
-	 * for disambiguation, not uniqueness).  Limit the scan-key comparison to
-	 * the true unique columns for the duration of this check.
-	 */
-	nuniqs = IndexRelationGetNumberOfUniqueAttributes(rel);
-	saved_keysz = itup_key->keysz;
-	if (nuniqs < itup_key->keysz)
-		itup_key->keysz = nuniqs;
 
 	/* Assume unique until we find a duplicate */
 	*is_unique = true;
-
-	/*
-	 * ProgreSQL: cleared unless we need the caller to re-descend after taking a
-	 * conflicting partition's lock in the correct order (see the candidate-side
-	 * open below).
-	 */
 	*retryPartition = InvalidOid;
 
 	InitDirtySnapshot(SnapshotDirty);
@@ -727,334 +636,161 @@ _bt_check_unique(Relation rel, BTInsertState insertstate, Relation heapRel,
 				 * Check if there's any table tuples for this index entry
 				 * satisfying SnapshotDirty. This is necessary because for AMs
 				 * with optimizations like heap's HOT, we have just a single
-				 * index entry for the entire chain.
-				 *
-				 * For ProgreSQL spanning indexes, the TID lives in a partition,
-				 * not in heapRel (the root).  Extract the child OID from the
-				 * last key column of the candidate tuple and open that
-				 * partition for the liveness check.
+				 * index entry for the entire chain.  (ProgreSQL: a spanning
+				 * entry's tuple is in the leaf its partseq names.)
 				 */
-				else
+				else if (RelationIsSpanning(rel) ?
+						 SpanningIndexFetchTupleCheck(rel, curitup, &htid,
+													  &SnapshotDirty, &all_dead,
+													  retryPartition) :
+						 table_index_fetch_tuple_check(heapRel, &htid,
+													   &SnapshotDirty,
+													   &all_dead))
 				{
-					Relation	checkRel = heapRel;
-					Relation	spanChildRel = NULL;
-					bool		span_unresolved = false;
+					TransactionId xwait;
 
-					if (nuniqs < saved_keysz)
+					/*
+					 * It is a duplicate. If we are only doing a partial
+					 * check, then don't bother checking if the tuple is being
+					 * updated in another transaction. Just return the fact
+					 * that it is a potential conflict and leave the full
+					 * check till later. Don't invalidate binary search
+					 * bounds.
+					 */
+					if (checkUnique == UNIQUE_CHECK_PARTIAL)
 					{
-						bool		seqnull;
-						Datum		seqval;
-
-						seqval = index_getattr(curitup, saved_keysz,
-											   RelationGetDescr(rel), &seqnull);
-						if (seqnull)
-						{
-							/* No partseq to resolve: cannot probe a partition. */
-							span_unresolved = true;
-						}
-						else
-						{
-							int32		partseq = DatumGetInt32(seqval);
-							Oid		child_relid =
-								SpanningResolvePartseqRelid(rel, partseq);
-
-							if (OidIsValid(child_relid))
-							{
-								/*
-								 * Probe the resolved conflicting partition's heap.
-								 * Acquire its AccessShareLock CONDITIONALLY: when it is
-								 * free we take it without blocking -- so no heavyweight
-								 * lock is ever waited for while the leaf buffer content
-								 * lock is held -- and open the relation with NoLock,
-								 * which is assert-safe now that we hold the lock.
-								 * try_table_open still returns NULL on a vanished relid,
-								 * preserving the defensive degrade to "unresolved" if the
-								 * partition-removal invariant is ever weakened.
-								 *
-								 * If the conditional acquire fails, a concurrent
-								 * DROP/DETACH holds the partition's AccessExclusiveLock
-								 * (and is itself blocked behind this INSERT's root
-								 * AccessShareLock, by that same invariant).  Blocking on
-								 * it here would pin the leaf buffer for the whole wait --
-								 * the latency residual this restructure closes.  Instead
-								 * signal the caller (via *retryPartition) to release the
-								 * buffer and the spanning value lock and re-descend after
-								 * taking the partition lock in the correct order.
-								 */
-								if (ConditionalLockRelationOid(child_relid,
-															   AccessShareLock))
-								{
-									spanChildRel = try_table_open(child_relid, NoLock);
-									if (spanChildRel != NULL)
-										checkRel = spanChildRel;
-									else
-									{
-										/* vanished despite the invariant: drop lock, skip */
-										UnlockRelationOid(child_relid, AccessShareLock);
-										span_unresolved = true;
-									}
-								}
-								else
-								{
-									*retryPartition = child_relid;
-									if (nbuf != InvalidBuffer)
-										_bt_relbuf(rel, nbuf);
-									/*
-									 * The caller re-descends (goto search), so the
-									 * binary-search bounds cached during this check
-									 * must be invalidated -- exactly as the xwait
-									 * return below does.
-									 */
-									insertstate->bounds_valid = false;
-									itup_key->keysz = saved_keysz;
-									return InvalidTransactionId;
-								}
-							}
-							else
-							{
-								/*
-								 * A partseq that no longer resolves belongs to a
-								 * detached/dropped partition whose entry has not
-								 * yet been retired.  It no longer enforces
-								 * uniqueness and must NOT be probed: heapRel is the
-								 * storage-less partitioned root (rd_tableam ==
-								 * NULL), so table_index_fetch_tuple_check would
-								 * dereference NULL and crash.  Treat it as
-								 * not-a-conflict and keep scanning.
-								 *
-								 * Do NOT mark it LP_DEAD here: the partseq may be
-								 * unresolvable only because of an uncommitted
-								 * DETACH in this same transaction that could still
-								 * roll back.  The deferred pre-commit retirement in
-								 * spanning_ddl.c performs the durable marking once
-								 * the DETACH/DROP actually commits.
-								 */
-								span_unresolved = true;
-							}
-						}
-					}
-
-					if (span_unresolved)
-					{
-						/*
-						 * Not a conflict and not probeable; skip the
-						 * storage-less-root fetch and continue the scan.
-						 */
-						all_dead = false;
-					}
-					else if (table_index_fetch_tuple_check(checkRel, &htid,
-													  &SnapshotDirty,
-													  &all_dead))
-					{
-						TransactionId xwait;
-
-						/*
-						 * It is a duplicate. If we are only doing a partial
-						 * check, then don't bother checking if the tuple is being
-						 * updated in another transaction. Just return the fact
-						 * that it is a potential conflict and leave the full
-						 * check till later. Don't invalidate binary search
-						 * bounds.
-						 */
-						if (checkUnique == UNIQUE_CHECK_PARTIAL)
-						{
-							if (spanChildRel)
-								table_close(spanChildRel, AccessShareLock);
-							if (nbuf != InvalidBuffer)
-								_bt_relbuf(rel, nbuf);
-							*is_unique = false;
-							itup_key->keysz = saved_keysz;
-							return InvalidTransactionId;
-						}
-
-						/*
-						 * If this tuple is being updated by other transaction
-						 * then we have to wait for its commit/abort.
-						 */
-						xwait = (TransactionIdIsValid(SnapshotDirty.xmin)) ?
-							SnapshotDirty.xmin : SnapshotDirty.xmax;
-
-						if (TransactionIdIsValid(xwait))
-						{
-							if (spanChildRel)
-								table_close(spanChildRel, AccessShareLock);
-							if (nbuf != InvalidBuffer)
-								_bt_relbuf(rel, nbuf);
-							/* Tell _bt_doinsert to wait... */
-							*speculativeToken = SnapshotDirty.speculativeToken;
-							/* Caller releases lock on buf immediately */
-							insertstate->bounds_valid = false;
-							itup_key->keysz = saved_keysz;
-							return xwait;
-						}
-
-						/*
-						 * Otherwise we have a definite conflict.  But before
-						 * complaining, look to see if the tuple we want to insert
-						 * is itself now committed dead --- if so, don't complain.
-						 * This is a waste of time in normal scenarios but we must
-						 * do it to support CREATE INDEX CONCURRENTLY.
-						 *
-						 * We must follow HOT-chains here because during
-						 * concurrent index build, we insert the root TID though
-						 * the actual tuple may be somewhere in the HOT-chain.
-						 * While following the chain we might not stop at the
-						 * exact tuple which triggered the insert, but that's OK
-						 * because if we find a live tuple anywhere in this chain,
-						 * we have a unique key conflict.  The other live tuple is
-						 * not part of this chain because it had a different index
-						 * entry.
-						 *
-						 * For spanning indexes, use the partition that owns the
-						 * new tuple (last key column of itup carries its partseq).
-						 */
-						{
-							Relation	selfCheckRel = heapRel;
-							Relation	selfChildRel = NULL;
-							bool		self_unresolved = false;
-
-							if (nuniqs < saved_keysz)
-							{
-								bool		seqnull;
-								Datum		seqval;
-
-								seqval = index_getattr(itup, saved_keysz,
-													   RelationGetDescr(rel),
-													   &seqnull);
-								if (!seqnull)
-								{
-									int32	partseq = DatumGetInt32(seqval);
-									Oid		self_relid =
-										SpanningResolvePartseqRelid(rel, partseq);
-
-									/*
-									 * self_relid is the partition THIS insert is
-									 * writing, so we already hold RowExclusiveLock on it
-									 * (or AccessShareLock when backfilling): it cannot
-									 * vanish under us and is guaranteed live.  Open with
-									 * NoLock -- assert-safe given that already-held lock,
-									 * and taking no fresh heavyweight lock under the
-									 * buffer content lock.  try_table_open still degrades
-									 * to "treat self as live" on the impossible vanished
-									 * case.
-									 */
-									if (OidIsValid(self_relid))
-									{
-										selfChildRel = try_table_open(self_relid, NoLock);
-										if (selfChildRel != NULL)
-											selfCheckRel = selfChildRel;
-										else
-											self_unresolved = true;
-									}
-									else
-										self_unresolved = true;
-								}
-							}
-
-							htid = itup->t_tid;
-							/* a self tuple that could not be opened is treated as live */
-							if (self_unresolved ||
-								table_index_fetch_tuple_check(selfCheckRel, &htid,
-															  SnapshotSelf, NULL))
-							{
-								/* Normal case --- it's still live */
-							}
-							else
-							{
-								/*
-								 * It's been deleted, so no error, and no need to
-								 * continue searching.
-								 */
-								if (selfChildRel)
-									table_close(selfChildRel, NoLock);
-								if (spanChildRel)
-									table_close(spanChildRel, AccessShareLock);
-								break;
-							}
-
-							if (selfChildRel)
-								table_close(selfChildRel, NoLock);
-						}
-
-						/*
-						 * Check for a conflict-in as we would if we were going to
-						 * write to this page.  We aren't actually going to write,
-						 * but we want a chance to report SSI conflicts that would
-						 * otherwise be masked by this unique constraint
-						 * violation.
-						 */
-						CheckForSerializableConflictIn(rel, NULL, BufferGetBlockNumber(insertstate->buf));
-
-						if (spanChildRel)
-							table_close(spanChildRel, AccessShareLock);
-
-						/*
-						 * This is a definite conflict.  Break the tuple down into
-						 * datums and report the error.  But first, make sure we
-						 * release the buffer locks we're holding ---
-						 * BuildIndexValueDescription could make catalog accesses,
-						 * which in the worst case might touch this same index and
-						 * cause deadlocks.
-						 */
 						if (nbuf != InvalidBuffer)
 							_bt_relbuf(rel, nbuf);
-						_bt_relbuf(rel, insertstate->buf);
-						insertstate->buf = InvalidBuffer;
-						insertstate->bounds_valid = false;
-
-						{
-							Datum		values[INDEX_MAX_KEYS];
-							bool		isnull[INDEX_MAX_KEYS];
-							char	   *key_desc;
-
-							index_deform_tuple(itup, RelationGetDescr(rel),
-											   values, isnull);
-
-							key_desc = BuildIndexValueDescription(rel, values,
-																  isnull);
-
-							ereport(ERROR,
-									(errcode(ERRCODE_UNIQUE_VIOLATION),
-									 errmsg("duplicate key value violates unique constraint \"%s\"",
-											RelationGetRelationName(rel)),
-									 key_desc ? errdetail("Key %s already exists.",
-														  key_desc) : 0,
-									 errtableconstraint(heapRel,
-														RelationGetRelationName(rel))));
-						}
+						*is_unique = false;
+						return InvalidTransactionId;
 					}
-					else if (all_dead && (!inposting ||
-										  (prevalldead &&
-										   curposti == BTreeTupleGetNPosting(curitup) - 1)))
+
+					/*
+					 * If this tuple is being updated by other transaction
+					 * then we have to wait for its commit/abort.
+					 */
+					xwait = (TransactionIdIsValid(SnapshotDirty.xmin)) ?
+						SnapshotDirty.xmin : SnapshotDirty.xmax;
+
+					if (TransactionIdIsValid(xwait))
+					{
+						if (nbuf != InvalidBuffer)
+							_bt_relbuf(rel, nbuf);
+						/* Tell _bt_doinsert to wait... */
+						*speculativeToken = SnapshotDirty.speculativeToken;
+						/* Caller releases lock on buf immediately */
+						insertstate->bounds_valid = false;
+						return xwait;
+					}
+
+					/*
+					 * Otherwise we have a definite conflict.  But before
+					 * complaining, look to see if the tuple we want to insert
+					 * is itself now committed dead --- if so, don't complain.
+					 * This is a waste of time in normal scenarios but we must
+					 * do it to support CREATE INDEX CONCURRENTLY.
+					 *
+					 * We must follow HOT-chains here because during
+					 * concurrent index build, we insert the root TID though
+					 * the actual tuple may be somewhere in the HOT-chain.
+					 * While following the chain we might not stop at the
+					 * exact tuple which triggered the insert, but that's OK
+					 * because if we find a live tuple anywhere in this chain,
+					 * we have a unique key conflict.  The other live tuple is
+					 * not part of this chain because it had a different index
+					 * entry.
+					 */
+					htid = itup->t_tid;
+					if (RelationIsSpanning(rel) ?
+						SpanningIndexFetchTupleCheck(rel, itup, &htid,
+													 SnapshotSelf, NULL, NULL) :
+						table_index_fetch_tuple_check(heapRel, &htid,
+													  SnapshotSelf, NULL))
+					{
+						/* Normal case --- it's still live */
+					}
+					else
 					{
 						/*
-						 * The conflicting tuple (or all HOT chains pointed to by
-						 * all posting list TIDs) is dead to everyone, so mark
-						 * the index entry killed.  It's ok if we're not allowed
-						 * to, this isn't required for correctness.
+						 * It's been deleted, so no error, and no need to
+						 * continue searching
 						 */
-						Buffer		buf;
-
-						if (spanChildRel)
-							table_close(spanChildRel, AccessShareLock);
-
-						/* Be sure to operate on the proper buffer */
-						if (nbuf != InvalidBuffer)
-							buf = nbuf;
-						else
-							buf = insertstate->buf;
-
-						ItemIdMarkDead(curitemid);
-						opaque->btpo_flags |= BTP_HAS_GARBAGE;
-
-						/*
-						 * Mark buffer with a dirty hint, since state is not
-						 * crucial.
-						 */
-						MarkBufferDirtyHint(buf, true);
+						break;
 					}
-					else if (spanChildRel)
-						table_close(spanChildRel, AccessShareLock);
+
+					/*
+					 * Check for a conflict-in as we would if we were going to
+					 * write to this page.  We aren't actually going to write,
+					 * but we want a chance to report SSI conflicts that would
+					 * otherwise be masked by this unique constraint
+					 * violation.
+					 */
+					CheckForSerializableConflictIn(rel, NULL, BufferGetBlockNumber(insertstate->buf));
+
+					/*
+					 * This is a definite conflict.  Break the tuple down into
+					 * datums and report the error.  But first, make sure we
+					 * release the buffer locks we're holding ---
+					 * BuildIndexValueDescription could make catalog accesses,
+					 * which in the worst case might touch this same index and
+					 * cause deadlocks.
+					 */
+					if (nbuf != InvalidBuffer)
+						_bt_relbuf(rel, nbuf);
+					_bt_relbuf(rel, insertstate->buf);
+					insertstate->buf = InvalidBuffer;
+					insertstate->bounds_valid = false;
+
+					{
+						Datum		values[INDEX_MAX_KEYS];
+						bool		isnull[INDEX_MAX_KEYS];
+						char	   *key_desc;
+
+						index_deform_tuple(itup, RelationGetDescr(rel),
+										   values, isnull);
+
+						key_desc = BuildIndexValueDescription(rel, values,
+															  isnull);
+
+						ereport(ERROR,
+								(errcode(ERRCODE_UNIQUE_VIOLATION),
+								 errmsg("duplicate key value violates unique constraint \"%s\"",
+										RelationGetRelationName(rel)),
+								 key_desc ? errdetail("Key %s already exists.",
+													  key_desc) : 0,
+								 errtableconstraint(heapRel,
+													RelationGetRelationName(rel))));
+					}
+				}
+				else if (all_dead && (!inposting ||
+									  (prevalldead &&
+									   curposti == BTreeTupleGetNPosting(curitup) - 1)))
+				{
+					/*
+					 * The conflicting tuple (or all HOT chains pointed to by
+					 * all posting list TIDs) is dead to everyone, so mark the
+					 * index entry killed.
+					 */
+					ItemIdMarkDead(curitemid);
+					opaque->btpo_flags |= BTP_HAS_GARBAGE;
+
+					/*
+					 * Mark buffer with a dirty hint, since state is not
+					 * crucial. Be sure to mark the proper buffer dirty.
+					 */
+					if (nbuf != InvalidBuffer)
+						MarkBufferDirtyHint(nbuf, true);
+					else
+						MarkBufferDirtyHint(insertstate->buf, true);
+				}
+
+				/* ProgreSQL: the caller must lock a spanning leaf and retry */
+				if (unlikely(OidIsValid(*retryPartition)))
+				{
+					if (nbuf != InvalidBuffer)
+						_bt_relbuf(rel, nbuf);
+					insertstate->bounds_valid = false;
+					return InvalidTransactionId;
 				}
 
 				/*
@@ -1130,7 +866,6 @@ _bt_check_unique(Relation rel, BTInsertState insertstate, Relation heapRel,
 	if (nbuf != InvalidBuffer)
 		_bt_relbuf(rel, nbuf);
 
-	itup_key->keysz = saved_keysz;
 	return InvalidTransactionId;
 }
 
@@ -3063,17 +2798,10 @@ _bt_delete_or_dedup_one_page(Relation rel, Relation heapRel,
 	Assert(!simpleonly || (!checkingunique && !uniquedup && !indexUnchanged));
 
 	/*
-	 * ProgreSQL: a spanning index's heapRel is the partitioned root, which has
-	 * no table access method (rd_tableam is NULL), and its heap TIDs are
-	 * partition-local.  The heap-probing pre-split deletion passes (simple and
-	 * bottom-up) call table_index_delete_tuples on heapRel, which would
-	 * dereference that NULL AM and crash; they also cannot be correct against a
-	 * single "heap" when the TIDs span many partitions.  Deduplication is also
-	 * skipped: a spanning index carries the trailing partseq key column, so its
-	 * posting-list/natts accounting is not exercised elsewhere, and avoiding
-	 * posting lists keeps the spanning vacuum/drain paths simpler.  So a spanning
-	 * leaf about to split just splits; VACUUM and the spanning drain retire dead
-	 * entries instead.
+	 * ProgreSQL: a spanning index's TIDs point into many leaf heaps, not into
+	 * heapRel, so the heap-probing deletion passes below cannot work on it, and
+	 * it is never deduplicated.  A full spanning leaf just splits; VACUUM
+	 * retires its dead entries.
 	 */
 	if (RelationIsSpanning(rel))
 		return;

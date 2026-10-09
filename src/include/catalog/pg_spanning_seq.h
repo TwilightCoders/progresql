@@ -13,12 +13,10 @@
  * be handed to a later joiner, or a surviving-but-stale entry keyed on that
  * number could silently re-resolve to the wrong partition.
  *
- * The original allocator derived "next partseq" as MAX(indpartseq) + 1 over the
- * *surviving* pg_index_partition rows.  Detaching the highest-numbered partition
- * lowered that maximum, so the next joiner reused the freed number --- the root
- * cause of several spanning-index corruption modes.  This catalog replaces that
- * scan with a durable monotonic counter: one row per spanning index recording
- * spseqnext, the next partseq to hand out.  Allocation reads spseqnext, returns
+ * A maximum over the surviving pg_index_partition rows would not do: detaching
+ * the highest-numbered partition lowers it, handing the freed number to the next
+ * joiner.  This catalog is instead a durable monotonic counter: one row per
+ * spanning index recording spseqnext, the next partseq to hand out.  Allocation reads spseqnext, returns
  * it, and bumps the row; DETACH/DROP never touches it.
  *
  * The counter row is created lazily when a spanning index's first partition is

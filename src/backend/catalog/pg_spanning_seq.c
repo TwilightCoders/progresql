@@ -10,12 +10,9 @@
  * partseq is 1) and dropped with the index (RemoveSpanningSeqForIndex).  See
  * pg_spanning_seq.h for the full rationale.
  *
- * The previous allocator computed the next partseq as MAX(indpartseq) + 1 over
- * surviving pg_index_partition rows, which reused a number whenever the
- * highest-numbered partition was detached/dropped.  This counter removes that
- * reuse: DETACH/DROP deletes only the map row, never the counter, so a later
- * joiner always gets a strictly larger number than any partition that ever
- * belonged to the index.
+ * DETACH/DROP deletes only the map row, never the counter, so a later joiner
+ * always gets a strictly larger number than any partition that ever belonged
+ * to the index.
  *
  * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California

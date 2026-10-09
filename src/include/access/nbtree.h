@@ -337,13 +337,10 @@ typedef struct BTPendingFSM
 } BTPendingFSM;
 
 /*
- * ProgreSQL coalesced spanning-index drain (DHR): the kill set for a single
- * btvacuumscan that retires the dead entries of MANY partitions at once.  Unlike
- * the eager per-leaf bt_spanning_bulkdelete (one partseq, one TID callback), the
- * drain gates each index entry on whether its partseq is "dirty" and, if so,
- * whether its heap TID is in that partition's set of currently-LP_DEAD TIDs.
- * deadbypartseq is indexed by partseq (0..maxpartseq); a NULL slot means the
- * partition is not being drained, so all its entries are retained.
+ * ProgreSQL spanning-index vacuum: the kill set for one btvacuumscan, which may
+ * retire the dead entries of one leaf or of many.  deadbypartseq is indexed by
+ * partseq (0..maxpartseq); a NULL slot means that leaf is not being vacuumed,
+ * so all its entries are retained.
  */
 struct TidStore;				/* avoid pulling access/tidstore.h into nbtree.h */
 typedef struct BTSpanningDrainKill
@@ -370,29 +367,9 @@ typedef struct BTVacState
 	int			npendingpages;	/* current # valid pendingpages */
 
 	/*
-	 * ProgreSQL spanning-index vacuum.  When spanning is true, an index tuple
-	 * is eligible for the callback's per-TID delete test only if its trailing
-	 * partseq key column equals spanning_partseq.  Reading the partseq from the
-	 * tuple key (which a TID-only callback cannot do) makes spanning-index
-	 * VACUUM exact: heap TIDs are partition-local and collide across
-	 * partitions, so the partseq gate is what prevents collaterally deleting a
-	 * sibling partition's live entry.  Deletion still flows through the
-	 * WAL-logged _bt_delitems_vacuum path, so it is crash-safe.
-	 *
-	 * Appended at the end of the struct only as a code-churn convenience (this
-	 * is a private in-process struct, not an on-disk/ABI layout, so field order
-	 * is not load-bearing; the benefit is just smaller diffs against upstream).
-	 */
-	bool		spanning;
-	int32		spanning_partseq;
-
-	/*
-	 * DHR coalesced drain.  When spanning_kill is non-NULL, this scan is a
-	 * multi-partseq drain rather than an eager single-partition bulkdelete: the
-	 * gate resolves each entry's partseq to its kill set (spanning_cur_kill, set
-	 * transiently per entry) and deletes the entry iff its TID is in that set.
-	 * spanning_cur_kill is also consulted by btreevacuumposting for posting
-	 * lists.  Both are NULL for ordinary and eager-spanning vacuums.
+	 * ProgreSQL: for a spanning-index vacuum, the per-partseq kill sets, and
+	 * the one resolved for the entry being tested (also consulted by
+	 * btreevacuumposting).  Both NULL for an ordinary vacuum.
 	 */
 	BTSpanningDrainKill *spanning_kill;
 	struct TidStore *spanning_cur_kill;
@@ -1257,11 +1234,6 @@ extern IndexBulkDeleteResult *btbulkdelete(IndexVacuumInfo *info,
 										   void *callback_state);
 extern IndexBulkDeleteResult *btvacuumcleanup(IndexVacuumInfo *info,
 											  IndexBulkDeleteResult *stats);
-extern IndexBulkDeleteResult *bt_spanning_bulkdelete(IndexVacuumInfo *info,
-													 IndexBulkDeleteResult *stats,
-													 int32 partseq,
-													 IndexBulkDeleteCallback callback,
-													 void *callback_state);
 extern IndexBulkDeleteResult *bt_spanning_drain(IndexVacuumInfo *info,
 												IndexBulkDeleteResult *stats,
 												BTSpanningDrainKill *kill);

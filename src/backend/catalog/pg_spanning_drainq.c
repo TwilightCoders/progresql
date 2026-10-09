@@ -10,11 +10,6 @@
  * coalesced drain retires all queued entries in a single scan.  See
  * pg_spanning_drainq.h for the full rationale.
  *
- * This module currently provides only the index-drop cleanup; the enqueue
- * (writer), the dirty-set reader, and the drain itself land in later increments
- * of the E5 work, alongside the vacuum and autovacuum changes that exercise
- * them.
- *
  * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
@@ -47,7 +42,7 @@
  * is vacuumed by one transaction at a time, so re-enqueue of the same
  * (index, partseq) only happens in a later run) --- so we deliberately leave
  * sdq_enqueue_xid untouched on update: it is already the oldest, which is exactly
- * the age signal the drain trigger wants.
+ * the age of the oldest pending work.
  *
  * Caller holds at least AccessShareLock on spanningIndex (to read its relcache
  * entry / partseq); the RowExclusiveLock taken here on the queue catalog plus the
@@ -107,10 +102,11 @@ SpanningDrainqEnqueue(Relation spanningIndex, int32 partseq, int64 ndead)
  *		pending un-drained rows for this spanning index.  This is the drain's
  *		snapshot of "which partitions need draining".
  *
- * Scans by the leading column of the PK index.  The caller (the drain) holds
- * ShareUpdateExclusiveLock on the spanning index, so no concurrent drain runs;
- * vacuum only ever ADDS rows (enqueue), never removes, so every partseq in the
- * returned snapshot remains valid for the duration of the drain.
+ * Scans by the leading column of the PK index.  The drain calls this before
+ * taking any lock, then locks each partition the snapshot names; that lock
+ * blocks the partition's only enqueuer, so its row stays stable until the drain
+ * deletes it.  A row removed concurrently by DETACH or DROP leaves a partseq
+ * that no longer resolves, and the drain skips it.
  */
 List *
 SpanningDrainqListDirty(Oid spanningIndexOid)
@@ -156,9 +152,7 @@ SpanningDrainqListDirty(Oid spanningIndexOid)
  * lossy, and no nudge is issued at all if autovacuum was off at enqueue time).
  * The durable queue --- not the shmem request --- is the source of truth.
  *
- * A full catalog scan: the queue is tiny (O(#partitions) rows, usually one
- * spanning index), so de-duplicating with list_member_oid is cheap and does not
- * depend on scan order.  Caller provides the snapshot (an active transaction).
+ * A full catalog scan: the queue is tiny (O(#partitions) rows).
  */
 List *
 SpanningDrainqListAllIndexes(void)
@@ -176,8 +170,7 @@ SpanningDrainqListAllIndexes(void)
 	{
 		Form_pg_spanning_drainq form = (Form_pg_spanning_drainq) GETSTRUCT(tup);
 
-		if (!list_member_oid(result, form->sdq_idxid))
-			result = lappend_oid(result, form->sdq_idxid);
+		result = list_append_unique_oid(result, form->sdq_idxid);
 	}
 
 	systable_endscan(scan);
@@ -187,26 +180,18 @@ SpanningDrainqListAllIndexes(void)
 }
 
 /*
- * SpanningDrainqDeleteList
- *		Delete the (spanningIndexOid, partseq) rows for each partseq in the list.
- *		Called by the drain after it has retired those partitions' spanning
- *		entries and reaped their heap slots.
- *
- * Deletes only the listed partseqs --- never the whole index's rows --- so a
- * partition that enqueued during this drain (a partseq not in the snapshot) is
- * left for the next drain.  Each listed partseq's row is stable because the
- * drain holds that partition's lock, blocking the only writer (vacuum enqueue).
+ * drainq_delete
+ *		Delete this spanning index's queue rows: every one if all, else those
+ *		whose partseq is in partseqs.  Scans by the leading column of the
+ *		(sdq_idxid, sdq_partseq) primary-key index.
  */
-void
-SpanningDrainqDeleteList(Oid spanningIndexOid, List *partseqs)
+static void
+drainq_delete(Oid spanningIndexOid, List *partseqs, bool all)
 {
 	Relation	catalog;
 	ScanKeyData skey;
 	SysScanDesc scan;
 	HeapTuple	tup;
-
-	if (partseqs == NIL)
-		return;
 
 	catalog = table_open(SpanningDrainqRelationId, RowExclusiveLock);
 
@@ -222,7 +207,7 @@ SpanningDrainqDeleteList(Oid spanningIndexOid, List *partseqs)
 	{
 		Form_pg_spanning_drainq form = (Form_pg_spanning_drainq) GETSTRUCT(tup);
 
-		if (list_member_int(partseqs, form->sdq_partseq))
+		if (all || list_member_int(partseqs, form->sdq_partseq))
 			CatalogTupleDelete(catalog, &tup->t_self);
 	}
 
@@ -231,80 +216,42 @@ SpanningDrainqDeleteList(Oid spanningIndexOid, List *partseqs)
 }
 
 /*
+ * SpanningDrainqDeleteList
+ *		Delete the (spanningIndexOid, partseq) rows for each partseq in the list.
+ *		Called by the drain after it has retired those partitions' spanning
+ *		entries and reaped their heap slots.
+ *
+ * Deletes only the listed partseqs --- never the whole index's rows --- so a
+ * partition that enqueued during this drain (a partseq not in the snapshot) is
+ * left for the next drain.
+ */
+void
+SpanningDrainqDeleteList(Oid spanningIndexOid, List *partseqs)
+{
+	if (partseqs != NIL)
+		drainq_delete(spanningIndexOid, partseqs, false);
+}
+
+/*
  * RemoveSpanningDrainqForPartseq
  *		Drop the pg_spanning_drainq row for one (spanning index, partseq), if
- *		present.  Called from the DETACH/DROP partition-cleanup path so a
- *		departing partition's pending-drain obligation does not outlive its
- *		membership.  Otherwise the orphaned (idxid, partseq) row would describe
- *		a partition that is gone: a later drain would resolve it to no partition
- *		(harmless skip), but the row would leak until the index itself is
- *		dropped.  This is a transactional catalog delete --- it rolls back with
- *		an aborted DETACH, unlike the deferred LP_DEAD retirement.
- *
- * No-op if the partition had no pending drain row (the common case).  Scans the
- * (sdq_idxid, sdq_partseq) primary-key index with both keys.
+ *		present.  Called when a partition departs (DETACH/DROP), so its pending
+ *		obligation does not outlive its membership.  Transactional: it rolls
+ *		back with an aborted DETACH.
  */
 void
 RemoveSpanningDrainqForPartseq(Oid spanningIndexOid, int32 partseq)
 {
-	Relation	catalog;
-	ScanKeyData skey[2];
-	SysScanDesc scan;
-	HeapTuple	tup;
-
-	catalog = table_open(SpanningDrainqRelationId, RowExclusiveLock);
-
-	ScanKeyInit(&skey[0],
-				Anum_pg_spanning_drainq_sdq_idxid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(spanningIndexOid));
-	ScanKeyInit(&skey[1],
-				Anum_pg_spanning_drainq_sdq_partseq,
-				BTEqualStrategyNumber, F_INT4EQ,
-				Int32GetDatum(partseq));
-
-	scan = systable_beginscan(catalog, SpanningDrainqIdxidSeqIndexId,
-							  true, NULL, 2, skey);
-
-	while (HeapTupleIsValid(tup = systable_getnext(scan)))
-		CatalogTupleDelete(catalog, &tup->t_self);
-
-	systable_endscan(scan);
-	table_close(catalog, RowExclusiveLock);
+	drainq_delete(spanningIndexOid, list_make1_int(partseq), false);
 }
 
 /*
  * RemoveSpanningDrainqForIndex
  *		Drop all pg_spanning_drainq rows belonging to a spanning index.  Called
- *		from index_drop so the drain queue does not outlive the index it
- *		references (which would leave dangling sdq_idxid references to a recycled
- *		pg_class OID, and an undrainable orphan obligation).
- *
- * Scans by the leading column of the (sdq_idxid, sdq_partseq) primary-key
- * index, which serves "all rows for this index" without a dedicated
- * single-column index.
+ *		from index_drop so the queue does not outlive the index it references.
  */
 void
 RemoveSpanningDrainqForIndex(Oid spanningIndexOid)
 {
-	Relation	catalog;
-	ScanKeyData skey;
-	SysScanDesc scan;
-	HeapTuple	tup;
-
-	catalog = table_open(SpanningDrainqRelationId, RowExclusiveLock);
-
-	ScanKeyInit(&skey,
-				Anum_pg_spanning_drainq_sdq_idxid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(spanningIndexOid));
-
-	scan = systable_beginscan(catalog, SpanningDrainqIdxidSeqIndexId,
-							  true, NULL, 1, &skey);
-
-	while (HeapTupleIsValid(tup = systable_getnext(scan)))
-		CatalogTupleDelete(catalog, &tup->t_self);
-
-	systable_endscan(scan);
-	table_close(catalog, RowExclusiveLock);
+	drainq_delete(spanningIndexOid, NIL, true);
 }

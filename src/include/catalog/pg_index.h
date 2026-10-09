@@ -38,8 +38,8 @@ CATALOG(pg_index,2610,IndexRelationId) BKI_SCHEMA_MACRO
 												 * as indnkeyatts (all of them).
 												 * ProgreSQL spanning indexes set
 												 * this to indnkeyatts-1 to
-												 * exclude the appended
-												 * child_relid column. */
+												 * exclude the trailing partseq
+												 * column. */
 	bool		indisunique;	/* is this a unique index? */
 	bool		indnullsnotdistinct;	/* null treatment in unique index */
 	bool		indisprimary;	/* is this index for primary key? */

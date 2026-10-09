@@ -57,11 +57,7 @@
  */
 
 /*							yyyymmddN */
-/* ProgreSQL: bumped to add indnuniqatts column to pg_index (spanning indexes) */
-/* ProgreSQL: bumped to add pg_index_partition catalog (C1 partseq map) */
-/* ProgreSQL: bumped to add pg_spanning_drainq catalog (E5 deferred-vacuum queue) */
-/* ProgreSQL: bumped to add pg_drain_spanning_index() (E5 coalesced drain) */
-/* ProgreSQL: bumped to add pg_spanning_seq catalog (C1 partseq no-reuse counter) */
+/* ProgreSQL: spanning-index catalogs */
 #define CATALOG_VERSION_NO	202606031
 
 #endif

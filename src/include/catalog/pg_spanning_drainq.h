@@ -18,12 +18,8 @@
  * set of TIDs to delete is re-derived at drain time from the partition heap's
  * current LP_DEAD line pointers, so the queue is tiny: at most one row per
  * (spanning index, partseq), i.e. O(#partitions), regardless of dead-tuple
- * volume.  sdq_ndead and sdq_enqueue_xid carry only the volume and age signals
- * the drain trigger needs.
- *
- * As of this increment the catalog is defined and cleaned up with its owning
- * index, but not yet populated or consulted by any vacuum path; the enqueue,
- * drain, and trigger machinery land in later increments of the E5 work.
+ * volume.  sdq_ndead and sdq_enqueue_xid record the volume and age of the
+ * pending work for observability; nothing schedules on them.
  *
  * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -55,20 +51,15 @@ CATALOG(pg_spanning_drainq,563,SpanningDrainqRelationId)
 
 	/*
 	 * Oldest enqueue witness for this (index, partseq): the xid of the leaf
-	 * vacuum that first created this pending row since the last drain.  Used as
-	 * an age signal for the time-based drain trigger and to order drain
-	 * retirement.  A 32-bit TransactionId is sufficient and idiomatic (cf.
-	 * pg_class.relfrozenxid): drainq rows are transient --- drained well within
-	 * one xid epoch by the age trigger --- so they are compared with the
-	 * standard wraparound-aware TransactionIdPrecedes, never raw arithmetic.
+	 * vacuum that first created this pending row since the last drain.
 	 */
 	TransactionId sdq_enqueue_xid;
 
 	/*
 	 * Approximate count of dead TIDs enqueued for this (index, partseq) since
-	 * the last drain.  Accumulated in place by re-enqueue; drives the
-	 * threshold-based drain trigger.  Not authoritative for deletion --- the
-	 * drain re-derives the actual kill set from live LP_DEAD heap state.
+	 * the last drain, accumulated in place by re-enqueue.  Not authoritative
+	 * for deletion --- the drain re-derives the actual kill set from live
+	 * LP_DEAD heap state.
 	 */
 	int64		sdq_ndead;
 } FormData_pg_spanning_drainq;

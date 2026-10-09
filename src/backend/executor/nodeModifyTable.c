@@ -1244,10 +1244,7 @@ ExecInsert(ModifyTableContext *context,
 													   false);
 		}
 
-		/*
-		 * For ProgreSQL tables: if we just inserted into a leaf partition,
-		 * propagate the insert into any spanning indexes on the root.
-		 */
+		/* ProgreSQL: maintain spanning indexes covering this relation */
 		if (RelationHasSpanningAncestor(resultRelationDesc))
 			ExecInsertSpanningIndexTuples(slot, &slot->tts_tid,
 										  resultRelationDesc, estate);
@@ -2355,29 +2352,11 @@ ExecUpdateEpilogue(ModifyTableContext *context, UpdateContext *updateCxt,
 	list_free(recheckIndexes);
 
 	/*
-	 * For ProgreSQL spanning indexes: maintain them on an in-partition UPDATE
-	 * exactly as a leaf-local index is maintained, keying the decision on
-	 * HOT-vs-cold (updateCxt->updateIndexes), NOT on whether the spanning key
-	 * changed.  Cross-partition UPDATEs are handled as DELETE + INSERT and the
-	 * INSERT path already calls ExecInsertSpanningIndexTuples.
-	 *
-	 * - HOT update (updateIndexes != TU_All, i.e. TU_None/TU_Summarizing): the
-	 *   existing spanning entry stays valid.  heap_update keeps the HOT chain
-	 *   rooted at the original TID and on a single page, so
-	 *   heap_hot_search_buffer follows it to the live tuple; there is nothing
-	 *   to do, and inserting a duplicate-key entry would self-conflict.
-	 *
-	 * - Cold update (TU_All): the new tuple is a fresh chain root, possibly on
-	 *   a different heap page that the existing entry's root cannot reach
-	 *   (heap_hot_search_buffer never crosses pages).  A new spanning entry for
-	 *   the new TID is required, regardless of whether the spanning key columns
-	 *   changed -- spanning-key changes are forced cold (HOT-blocking on
-	 *   leaves), so this covers them too.
-	 *
-	 * Gating on "did the key change?" was a silent uniqueness-loss bug: a
-	 * page-full cold UPDATE of a NON-key column was misclassified as HOT and
-	 * its new entry dropped, so once the live tuple moved off its original page
-	 * the spanning index could no longer find it and admitted duplicates.
+	 * ProgreSQL: maintain spanning indexes exactly as a local index is
+	 * maintained -- on a cold update (TU_All), whether or not the key changed.
+	 * A cold update's new tuple is a fresh chain root, possibly on another
+	 * page, which the old entry cannot reach.  A HOT update keeps the old entry
+	 * valid.  A cross-partition UPDATE is a DELETE plus an INSERT.
 	 */
 	if (RelationHasSpanningAncestor(resultRelInfo->ri_RelationDesc) &&
 		updateCxt->updateIndexes == TU_All)

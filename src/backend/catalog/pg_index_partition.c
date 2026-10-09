@@ -9,14 +9,11 @@
  * spanning index's domain (at index build, REINDEX, or partition ATTACH),
  * recorded here, and never reused or recomputed thereafter.  Because partseq
  * is index-local and stable, spanning index entries that key on it survive
- * partition OID reuse and pg_upgrade --- the failure modes inherent to the
- * previous tableoid-based discriminator.
+ * partition OID reuse and pg_upgrade, which a relation-OID discriminator
+ * would not.
  *
  * This module provides the writer (get-or-allocate) and the reader
- * (resolver).  As of increment C the catalog is populated alongside the
- * still-tableoid-keyed index entries (dual-tracked); increment D switches the
- * stored discriminator to partseq and begins consuming the resolver on the
- * read path.
+ * (resolver).
  *
  * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -119,9 +116,9 @@ SpanningGetOrAllocPartseq(Relation spanningIndex, Oid partitionOid)
 		return partseq;
 
 	/*
-	 * Allocate a fresh partseq from the persistent per-index counter.  Unlike
-	 * the old MAX(indpartseq)+1 scan over surviving rows, the counter is never
-	 * lowered by DETACH/DROP, so a freed number is never reused --- a stale
+	 * Allocate a fresh partseq from the persistent per-index counter.  The
+	 * counter is never lowered by DETACH/DROP, so a freed number is never
+	 * reused --- a stale
 	 * index entry keyed on a departed partition's partseq therefore stays
 	 * unresolvable (and is safely skipped) rather than re-resolving to a later
 	 * joiner.  Done before opening pg_index_partition so we never hold locks on
@@ -145,8 +142,8 @@ SpanningGetOrAllocPartseq(Relation spanningIndex, Oid partitionOid)
 	table_close(catalog, RowExclusiveLock);
 
 	/*
-	 * Make the new row visible to the next max/lookup scan in this same
-	 * transaction (e.g. the next partition of a multi-partition build).
+	 * Make the new row visible to the next lookup in this same transaction
+	 * (e.g. the next partition of a multi-partition build).
 	 */
 	CommandCounterIncrement();
 
@@ -154,15 +151,14 @@ SpanningGetOrAllocPartseq(Relation spanningIndex, Oid partitionOid)
 }
 
 /*
- * SpanningResolvePartseqRelid
+ * SpanningResolvePartseqRelidByOid
  *		Map a stored partseq back to the partition relation it identifies, for
  *		a given spanning index.  Returns InvalidOid if no such mapping exists
  *		(e.g. the partition has been detached and its row removed).
  *
- * This is the read-side primitive: increment D calls it from the uniqueness
- * check and from VACUUM to turn a partseq read out of an index tuple back into
- * the heap that owns the referenced TID.  Uses the (indpartidxid, indpartseq)
- * syscache.
+ * This is the read-side primitive: the uniqueness check and VACUUM use it to
+ * turn a partseq read out of an index tuple back into the heap that owns the
+ * referenced TID.  Uses the (indpartidxid, indpartseq) syscache.
  */
 Oid
 SpanningResolvePartseqRelidByOid(Oid spanningIndexOid, int32 partseq)
@@ -193,24 +189,19 @@ SpanningResolvePartseqRelid(Relation spanningIndex, int32 partseq)
 
 /*
  * spanning_delete_partition_rows
- *		Delete every pg_index_partition row matching one column == targetOid,
- *		scanning by the supplied index.  Shared implementation for the two
- *		drop-cleanup entry points below.
+ *		Delete every pg_index_partition row matching the scan keys, scanning by
+ *		the supplied index.  Shared by the cleanup entry points below.
  */
 static void
-spanning_delete_partition_rows(AttrNumber keyAttno, Oid indexId, Oid targetOid)
+spanning_delete_partition_rows(Oid indexId, int nkeys, ScanKey skey)
 {
 	Relation	catalog;
-	ScanKeyData skey;
 	SysScanDesc scan;
 	HeapTuple	tup;
 
 	catalog = table_open(IndexPartitionRelationId, RowExclusiveLock);
 
-	ScanKeyInit(&skey, keyAttno, BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(targetOid));
-
-	scan = systable_beginscan(catalog, indexId, true, NULL, 1, &skey);
+	scan = systable_beginscan(catalog, indexId, true, NULL, nkeys, skey);
 
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 		CatalogTupleDelete(catalog, &tup->t_self);
@@ -233,12 +224,7 @@ spanning_delete_partition_rows(AttrNumber keyAttno, Oid indexId, Oid targetOid)
 void
 RemoveSpanningPartitionMapEntry(Oid spanningIndexOid, Oid partitionOid)
 {
-	Relation	catalog;
 	ScanKeyData skey[2];
-	SysScanDesc scan;
-	HeapTuple	tup;
-
-	catalog = table_open(IndexPartitionRelationId, RowExclusiveLock);
 
 	ScanKeyInit(&skey[0], Anum_pg_index_partition_indpartidxid,
 				BTEqualStrategyNumber, F_OIDEQ,
@@ -246,15 +232,7 @@ RemoveSpanningPartitionMapEntry(Oid spanningIndexOid, Oid partitionOid)
 	ScanKeyInit(&skey[1], Anum_pg_index_partition_indpartrelid,
 				BTEqualStrategyNumber, F_OIDEQ,
 				ObjectIdGetDatum(partitionOid));
-
-	scan = systable_beginscan(catalog, IndexPartitionIdxidRelidIndexId,
-							  true, NULL, 2, skey);
-
-	while (HeapTupleIsValid(tup = systable_getnext(scan)))
-		CatalogTupleDelete(catalog, &tup->t_self);
-
-	systable_endscan(scan);
-	table_close(catalog, RowExclusiveLock);
+	spanning_delete_partition_rows(IndexPartitionIdxidRelidIndexId, 2, skey);
 }
 
 /*
@@ -267,9 +245,12 @@ RemoveSpanningPartitionMapEntry(Oid spanningIndexOid, Oid partitionOid)
 void
 RemoveSpanningPartitionMapForIndex(Oid spanningIndexOid)
 {
-	spanning_delete_partition_rows(Anum_pg_index_partition_indpartidxid,
-								   IndexPartitionIdxidSeqIndexId,
-								   spanningIndexOid);
+	ScanKeyData skey;
+
+	ScanKeyInit(&skey, Anum_pg_index_partition_indpartidxid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(spanningIndexOid));
+	spanning_delete_partition_rows(IndexPartitionIdxidSeqIndexId, 1, &skey);
 }
 
 /*
@@ -282,7 +263,10 @@ RemoveSpanningPartitionMapForIndex(Oid spanningIndexOid)
 void
 RemoveSpanningPartitionMapForPartition(Oid partitionOid)
 {
-	spanning_delete_partition_rows(Anum_pg_index_partition_indpartrelid,
-								   IndexPartitionIdxidRelidIndexId,
-								   partitionOid);
+	ScanKeyData skey;
+
+	ScanKeyInit(&skey, Anum_pg_index_partition_indpartrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(partitionOid));
+	spanning_delete_partition_rows(IndexPartitionIdxidRelidIndexId, 1, &skey);
 }

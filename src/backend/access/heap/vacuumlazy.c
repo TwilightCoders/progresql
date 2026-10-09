@@ -135,20 +135,11 @@
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/multixact.h"
-#include "access/nbtree.h"
 #include "access/spanning.h"
-#include "access/table.h"
 #include "access/tidstore.h"
 #include "access/transam.h"
 #include "access/visibilitymap.h"
-#include "access/xlog.h"
 #include "access/xloginsert.h"
-#include "catalog/index.h"
-#include "catalog/partition.h"
-#include "catalog/pg_index.h"
-#include "catalog/pg_inherits.h"
-#include "catalog/pg_index_partition.h"
-#include "catalog/pg_spanning_drainq.h"
 #include "catalog/storage.h"
 #include "commands/dbcommands.h"
 #include "commands/progress.h"
@@ -156,7 +147,6 @@
 #include "common/int.h"
 #include "common/pg_prng.h"
 #include "executor/instrument.h"
-#include "fmgr.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "portability/instr_time.h"
@@ -165,13 +155,8 @@
 #include "storage/freespace.h"
 #include "storage/lmgr.h"
 #include "storage/read_stream.h"
-#include "utils/acl.h"
-#include "utils/fmgroids.h"
-#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_rusage.h"
-#include "utils/rel.h"
-#include "utils/syscache.h"
 #include "utils/timestamp.h"
 
 
@@ -280,11 +265,9 @@ typedef struct LVRelState
 	int			nindexes;
 
 	/*
-	 * ProgreSQL: true when rel is a leaf partition that has at least one
-	 * spanning index on an ancestor (root) relation.  Such a leaf must run the
-	 * two-pass vacuum strategy even when it has zero *local* indexes, so its
-	 * dead heap TIDs are collected (rather than reclaimed inline) and can be
-	 * used to durably retire the matching spanning-index entries.
+	 * ProgreSQL: rel is covered by a spanning index on an ancestor.  Such a
+	 * leaf runs the two-pass strategy even with no local indexes, so its dead
+	 * TIDs are collected and their spanning entries retired before the reap.
 	 */
 	bool		has_spanning_index;
 
@@ -465,31 +448,6 @@ static bool lazy_scan_noprune(LVRelState *vacrel, Buffer buf,
 							  bool *has_lpdead_items);
 static void lazy_vacuum(LVRelState *vacrel);
 static bool lazy_vacuum_all_indexes(LVRelState *vacrel);
-static void progresql_vacuum_spanning_indexes(LVRelState *vacrel);
-static void progresql_enqueue_spanning_drain(LVRelState *vacrel);
-static bool progresql_rel_has_spanning_ancestor(Relation rel);
-static bool spanning_tid_reaped(ItemPointer tid, void *state);
-
-/*
- * Populate an IndexVacuumInfo for a spanning-index vacuum/drain pass.  The
- * constant fields are identical across all three spanning call sites in this
- * file; centralizing them keeps the fork's copies from drifting and localizes
- * any future upstream IndexVacuumInfo field addition to one place.
- */
-static inline void
-spanning_init_ivinfo(IndexVacuumInfo *iv, Relation idx, Relation heap,
-					 BufferAccessStrategy bs)
-{
-	iv->index = idx;
-	iv->heaprel = heap;
-	iv->analyze_only = false;
-	iv->report_progress = false;
-	iv->estimated_count = true;
-	iv->message_level = DEBUG2;
-	iv->num_heap_tuples = -1;
-	iv->strategy = bs;
-}
-
 static void lazy_vacuum_heap_rel(LVRelState *vacrel);
 static void lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno,
 								  Buffer buffer, OffsetNumber *deadoffsets,
@@ -732,7 +690,7 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	vac_open_indexes(vacrel->rel, RowExclusiveLock, &vacrel->nindexes,
 					 &vacrel->indrels);
 	vacrel->bstrategy = bstrategy;
-	vacrel->has_spanning_index = progresql_rel_has_spanning_ancestor(rel);
+	vacrel->has_spanning_index = progresql_leaf_has_spanning_ancestor(rel);
 	if (instrument && vacrel->nindexes > 0)
 	{
 		/* Copy index names used by instrumentation (not error reporting) */
@@ -2497,817 +2455,12 @@ lazy_scan_noprune(LVRelState *vacrel,
  * ongoing VACUUM operation will definitely only have one index scan/round of
  * index vacuuming.
  */
-
-/*
- * spanning_tid_reaped
- *
- * Bulk-delete callback for spanning-index vacuum: report whether a heap TID is
- * one of the dead items collected for the partition under vacuum.  bt_spanning_
- * bulkdelete applies this only after gating each index entry on its partseq, so
- * the partition-local heap TID passed here is unambiguous.
- */
-static bool
-spanning_tid_reaped(ItemPointer tid, void *state)
-{
-	return TidStoreIsMember((TidStore *) state, tid);
-}
-
-/*
- * progresql_vacuum_spanning_indexes
- *
- * Retire this leaf partition's dead entries from the ProgreSQL spanning indexes
- * on its ancestor (root) relations.  Runs during lazy_vacuum() with dead_items
- * still populated, BEFORE the heap is reaped, so the index-before-heap ordering
- * the two-pass strategy depends on is preserved.
- *
- * Each spanning index is processed with bt_spanning_bulkdelete: the partition's
- * index-local partseq (from pg_index_partition) plus the dead-TID membership
- * test together identify exactly the entries to delete, and the removal is
- * WAL-logged (crash-safe).  A plain TID-only bulkdelete cannot do this: heap
- * TIDs are partition-local and collide across partitions, so it would
- * collaterally delete a sibling partition's live entry (the historical P0-5
- * collision).
- *
- * The spanning index is opened with ShareUpdateExclusiveLock to serialize
- * concurrent leaf-partition vacuums against the same shared index: _bt_start_
- * vacuum() raises "multiple active vacuums for index" if two run at once, and
- * SUEL is self-conflicting while not conflicting with the RowExclusiveLock that
- * concurrent DML on sibling partitions takes.
- */
-static void
-progresql_vacuum_spanning_indexes(LVRelState *vacrel)
-{
-	Oid			partOid = RelationGetRelid(vacrel->rel);
-	List	   *ancestors = progresql_spanning_ancestors(partOid);
-	ListCell   *lc;
-
-	foreach(lc, ancestors)
-	{
-		Oid			parentOid = lfirst_oid(lc);
-		Relation	parentRel;
-		List	   *indexoidlist;
-		ListCell   *il;
-
-		parentRel = table_open(parentOid, AccessShareLock);
-		indexoidlist = RelationGetIndexList(parentRel);
-
-		foreach(il, indexoidlist)
-		{
-			Oid				indexOid = lfirst_oid(il);
-			Relation		idxRel;
-			int32			partseq;
-			IndexVacuumInfo ivinfo;
-			IndexBulkDeleteResult *istat = NULL;
-
-			idxRel = index_open(indexOid, ShareUpdateExclusiveLock);
-
-			/* Only spanning indexes. */
-			if (!RelationIsSpanning(idxRel))
-			{
-				index_close(idxRel, ShareUpdateExclusiveLock);
-				continue;
-			}
-
-			/*
-			 * Resolve the vacuumed partition's index-local partseq.  If the
-			 * partition was never mapped into this index there is nothing to do.
-			 */
-			partseq = SpanningLookupPartseqByRelid(idxRel, partOid);
-			if (partseq < 0)
-			{
-				index_close(idxRel, ShareUpdateExclusiveLock);
-				continue;
-			}
-
-			/*
-			 * heaprel is used by btree vacuum for the page-recycle visibility
-			 * test (BTPageIsRecyclable -> GlobalVisCheckRemovableFullXid ->
-			 * GlobalVisHorizonKindForRel), which Asserts the relkind is a real
-			 * table (RELATION/MATVIEW/TOASTVALUE).  The spanning index's logical
-			 * "table" is the partitioned ROOT, but the root is
-			 * RELKIND_PARTITIONED_TABLE and would trip that Assert once the
-			 * spanning index accumulates deleted, recyclable pages.  Pass the
-			 * leaf currently being vacuumed instead: it is a real table and
-			 * yields the same (non-catalog, non-temp) global visibility horizon
-			 * class, so the recyclability decision is correct.
-			 */
-			spanning_init_ivinfo(&ivinfo, idxRel, vacrel->rel, vacrel->bstrategy);
-
-			istat = bt_spanning_bulkdelete(&ivinfo, istat, partseq,
-										   spanning_tid_reaped,
-										   (void *) vacrel->dead_items);
-			if (istat != NULL)
-				pfree(istat);
-
-			index_close(idxRel, ShareUpdateExclusiveLock);
-		}
-
-		list_free(indexoidlist);
-		table_close(parentRel, AccessShareLock);
-	}
-
-	list_free(ancestors);
-}
-
-/*
- * progresql_enqueue_spanning_drain
- *
- * DHR enqueue path (spanning_defer_vacuum on): instead of eagerly scanning each
- * ancestor spanning index to retire this leaf's dead entries --- a full index
- * scan per leaf, O(N^2) across a sweep --- record one durable pg_spanning_drainq
- * row per (spanning index, partseq) saying "this partition has pending dead
- * entries", and leave the heap's LP_DEAD line pointers un-reaped.  A later
- * coalesced drain scans each spanning index once, retires all queued partitions'
- * entries, and only then reaps the now-safe LP_DEAD slots.
- *
- * This does NOT open or scan the spanning btree: it takes only AccessShareLock
- * on the index (to read its relcache entry and resolve partseq via the syscache)
- * and writes the queue catalog.  O(#ancestor spanning indexes) per leaf vacuum.
- * The matching heap reap is suppressed by the caller (the LP_DEAD slots stay
- * un-reusable until the drain runs), which is what makes the deferral safe.
- */
-static void
-progresql_enqueue_spanning_drain(LVRelState *vacrel)
-{
-	Oid			partOid = RelationGetRelid(vacrel->rel);
-	int64		ndead = vacrel->dead_items_info->num_items;
-	/*
-	 * Use the inheritance-aware ancestor walk (declarative partitions AND
-	 * INHERITS parents, multiple-inheritance included) so the deferred-drain
-	 * enqueue set matches the eager path and the has_spanning_index gate.  The
-	 * partition-only get_partition_ancestors() would miss a spanning root
-	 * reachable only through a non-first inheritance parent (a diamond leaf),
-	 * silently dropping that leaf's deferred cleanup.
-	 */
-	List	   *ancestors = progresql_spanning_ancestors(partOid);
-	ListCell   *lc;
-
-	foreach(lc, ancestors)
-	{
-		Oid			parentOid = lfirst_oid(lc);
-		Relation	parentRel;
-		List	   *indexoidlist;
-		ListCell   *il;
-
-		parentRel = table_open(parentOid, AccessShareLock);
-		indexoidlist = RelationGetIndexList(parentRel);
-
-		foreach(il, indexoidlist)
-		{
-			Oid			indexOid = lfirst_oid(il);
-			Relation	idxRel;
-			int32		partseq;
-
-			idxRel = index_open(indexOid, AccessShareLock);
-
-			/* Only spanning indexes. */
-			if (!RelationIsSpanning(idxRel))
-			{
-				index_close(idxRel, AccessShareLock);
-				continue;
-			}
-
-			/* Resolve partseq; skip if this partition is not in the map. */
-			partseq = SpanningLookupPartseqByRelid(idxRel, partOid);
-			if (partseq < 0)
-			{
-				index_close(idxRel, AccessShareLock);
-				continue;
-			}
-
-			SpanningDrainqEnqueue(idxRel, partseq, ndead);
-
-			/*
-			 * Nudge autovacuum to drain this spanning index soon (the work item
-			 * runs progresql_drain_spanning_index in an autovacuum worker).
-			 * Best-effort and deduplicated: the durable pg_spanning_drainq is the
-			 * source of truth, so a dropped or lost request only delays the drain
-			 * until the next leaf vacuum re-requests.
-			 */
-			AutoVacuumRequestWork(AVW_SpanningIndexDrain,
-								  RelationGetRelid(idxRel),
-								  InvalidBlockNumber);
-
-			index_close(idxRel, AccessShareLock);
-		}
-
-		list_free(indexoidlist);
-		table_close(parentRel, AccessShareLock);
-	}
-
-	list_free(ancestors);
-}
-
-/*
- * One dirty partition for a coalesced spanning-index drain: its index-local
- * partseq, the partition relation (NULL if it was dropped/detached and can no
- * longer be resolved), and the set of its currently-LP_DEAD heap TIDs, which
- * serves as BOTH the index-scan kill set AND the heap-reap set.
- */
-typedef struct SpanningDrainEntry
-{
-	int32		partseq;
-	Oid			partOid;
-	Relation	partRel;
-	TidStore   *dead;
-} SpanningDrainEntry;
-
-/*
- * Sort dirty partitions by OID so every drain acquires partition locks in the
- * same global order, regardless of index-local partseq.  This makes drains of
- * different spanning indexes that share partitions deadlock-free.
- */
-static int
-spanning_drain_entry_cmp(const void *a, const void *b)
-{
-	Oid			oa = ((const SpanningDrainEntry *) a)->partOid;
-	Oid			ob = ((const SpanningDrainEntry *) b)->partOid;
-
-	if (oa < ob)
-		return -1;
-	if (oa > ob)
-		return 1;
-	return 0;
-}
-
-/*
- * spanning_drain_build_lpdead_store
- *		Scan a partition heap and collect every currently-LP_DEAD line pointer
- *		into a TidStore.  Read-only (share buffer lock); reads line-pointer state
- *		only, no tuple fetch --- LP_DEAD is the authoritative deadness proof.
- */
-static TidStore *
-spanning_drain_build_lpdead_store(Relation rel, BufferAccessStrategy bstrategy)
-{
-	BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
-	BlockNumber blkno;
-	TidStore   *store;
-	OffsetNumber offsets[MaxOffsetNumber];
-
-	store = TidStoreCreateLocal(maintenance_work_mem * (size_t) 1024, false);
-
-	for (blkno = 0; blkno < nblocks; blkno++)
-	{
-		Buffer		buf;
-		Page		page;
-		OffsetNumber off,
-					maxoff;
-		int			noff = 0;
-
-		vacuum_delay_point(false);
-
-		buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, bstrategy);
-		LockBuffer(buf, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buf);
-		maxoff = PageGetMaxOffsetNumber(page);
-
-		for (off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
-		{
-			ItemId		itemid = PageGetItemId(page, off);
-
-			if (ItemIdIsDead(itemid))
-				offsets[noff++] = off;
-		}
-
-		if (noff > 0)
-			TidStoreSetBlockOffsets(store, blkno, offsets, noff);
-
-		UnlockReleaseBuffer(buf);
-	}
-
-	return store;
-}
-
-/*
- * spanning_drain_reap_partition
- *		Turn the partition's now-safe LP_DEAD slots (those in `dead`, whose
- *		spanning entries the drain has already retired) into LP_UNUSED, making
- *		the slots reusable.  Standalone analogue of lazy_vacuum_heap_page's
- *		second pass.  Caller holds ShareUpdateExclusiveLock on the partition, so
- *		no concurrent vacuum can also be reaping; the defensive ItemIdIsDead
- *		guard tolerates anything unexpected by skipping it.
- *
- * Must run AFTER the index entries have been removed (WAL-logged): the index
- * delitems records precede these reap records in the WAL stream, so redo can
- * never reap a slot before its spanning entry is gone.
- *
- * Like lazy_vacuum_heap_page's second pass this takes only an exclusive (not
- * cleanup) buffer lock and logs a cleanup_lock=false PRUNE_VACUUM_CLEANUP
- * record --- valid because storage-less LP_DEAD slots can't be referenced by a
- * live scan.  Unlike lazy_vacuum_heap_page it does NOT update the visibility
- * map: a page that held LP_DEAD items was never PD_ALL_VISIBLE, so no VM bit is
- * stale after reaping; a later full VACUUM promotes the page if it became
- * all-visible.
- */
-static void
-spanning_drain_reap_partition(Relation rel, TidStore *dead,
-							  BufferAccessStrategy bstrategy)
-{
-	TidStoreIter *iter = TidStoreBeginIterate(dead);
-	TidStoreIterResult *res;
-	OffsetNumber offsets[MaxOffsetNumber];
-
-	while ((res = TidStoreIterateNext(iter)) != NULL)
-	{
-		BlockNumber blkno = res->blkno;
-		int			noff = TidStoreGetBlockOffsets(res, offsets, lengthof(offsets));
-		Buffer		buf;
-		Page		page;
-		OffsetNumber unused[MaxHeapTuplesPerPage];
-		int			nunused = 0;
-		Size		freespace = 0;
-
-		/* A heap page can hold at most MaxHeapTuplesPerPage line pointers. */
-		Assert(noff <= MaxHeapTuplesPerPage);
-
-		vacuum_delay_point(false);
-
-		buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, bstrategy);
-		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-		page = BufferGetPage(buf);
-
-		START_CRIT_SECTION();
-
-		for (int k = 0; k < noff; k++)
-		{
-			ItemId		itemid = PageGetItemId(page, offsets[k]);
-
-			/* Reap only if still a storage-less LP_DEAD slot (defensive). */
-			if (ItemIdIsDead(itemid) && !ItemIdHasStorage(itemid))
-			{
-				ItemIdSetUnused(itemid);
-				unused[nunused++] = offsets[k];
-			}
-		}
-
-		if (nunused > 0)
-		{
-			PageTruncateLinePointerArray(page);
-			MarkBufferDirty(buf);
-
-			if (RelationNeedsWAL(rel))
-				log_heap_prune_and_freeze(rel, buf,
-										  InvalidTransactionId,
-										  false,	/* no cleanup lock required */
-										  PRUNE_VACUUM_CLEANUP,
-										  NULL, 0,	/* frozen */
-										  NULL, 0,	/* redirected */
-										  NULL, 0,	/* dead */
-										  unused, nunused);
-		}
-
-		END_CRIT_SECTION();
-
-		if (nunused > 0)
-			freespace = PageGetHeapFreeSpace(page);
-
-		UnlockReleaseBuffer(buf);
-
-		if (nunused > 0)
-			RecordPageWithFreeSpace(rel, blkno, freespace);
-	}
-
-	TidStoreEndIterate(iter);
-}
-
-/*
- * spanning_drain_vacuum_local_indexes
- *		Retire, from every LOCAL index on a spanning leaf partition, the entries
- *		that point at the partition's currently-LP_DEAD slots (the same `dead`
- *		set the drain is about to reap).
- *
- * Needed when DHR defers a leaf that ALSO has local indexes (#38).  Such a leaf
- * vacuum enqueues without scanning ANY index, so by drain time its local indexes
- * still hold entries for the dead slots.  The drain must remove those local
- * entries before the reap frees the slots; otherwise a freed-then-reused slot
- * would collide with a surviving local-index entry (the reuse trap, in the
- * local-index direction).  Spanning indexes are skipped here -- they live on the
- * root, not the leaf, so RelationGetIndexList(partRel) never returns them, and
- * the coalesced multi-partseq scan in the caller retires them.
- *
- * ambulkdelete WAL-logs its deletions and the caller runs this BEFORE the heap
- * reap, so index-before-heap ordering holds for local indexes too.  The caller
- * holds ShareUpdateExclusiveLock on the partition, so no concurrent vacuum of the
- * same partition's indexes can race (the one-active-vacuum-per-index rule).
- */
-static void
-spanning_drain_vacuum_local_indexes(Relation partRel, TidStore *dead,
-									BufferAccessStrategy bstrategy)
-{
-	List	   *indexoidlist = RelationGetIndexList(partRel);
-	ListCell   *il;
-
-	foreach(il, indexoidlist)
-	{
-		Oid			indexOid = lfirst_oid(il);
-		Relation	idxRel = index_open(indexOid, RowExclusiveLock);
-		IndexVacuumInfo ivinfo;
-		IndexBulkDeleteResult *istat;
-
-		/* Spanning indexes are retired by the coalesced scan in the caller. */
-		if (RelationIsSpanning(idxRel))
-		{
-			index_close(idxRel, RowExclusiveLock);
-			continue;
-		}
-
-		spanning_init_ivinfo(&ivinfo, idxRel, partRel, bstrategy);
-
-		istat = index_bulk_delete(&ivinfo, NULL, spanning_tid_reaped,
-								  (void *) dead);
-		if (istat != NULL)
-			pfree(istat);
-
-		index_close(idxRel, RowExclusiveLock);
-	}
-	list_free(indexoidlist);
-}
-
-/*
- * progresql_drain_spanning_index
- *
- * The DHR coalesced drain: retire, in a SINGLE scan of the spanning index, the
- * dead entries enqueued by every leaf-partition VACUUM since the last drain, and
- * reap the now-safe LP_DEAD heap slots.  This is the O(N^2)->O(N) win --- N
- * per-leaf full index scans collapse to one.
- *
- * Lock order (index-before-heap for WAL; partition-before-index for locks):
- *   1. Verify spanning + snapshot dirty partseqs (syscache, no locks held).
- *   2. Resolve partseqs -> partition OIDs by index OID (syscache; no index lock).
- *   3. ShareUpdateExclusiveLock each partition IN OID ORDER.  This matches the
- *      eager spanning-vacuum path (which holds the partition's VACUUM lock, then
- *      opens the spanning index) -- both acquire partition-before-index, so a
- *      drain and a concurrent eager VACUUM of an enqueued partition cannot
- *      AB-BA deadlock.  OID order also makes drains of different spanning indexes
- *      that share partitions deadlock-free.  Holding the partition lock
- *      serializes vs that partition's VACUUM (so the reap can't double-fire and
- *      no concurrent enqueue mutates the rows we will delete) and blocks the
- *      only enqueuer, so the queue rows are stable.  Build each partition's
- *      LP_DEAD TidStore (kill set + reap set).
- *   4. NOW ShareUpdateExclusiveLock the index (after partitions): serializes
- *      drains, respects _bt_start_vacuum's one-active-vacuum rule.
- *   5. ONE multi-partseq btvacuumscan removes the matching index entries
- *      (WAL-logged _bt_delitems_vacuum).
- *   6. Reap the now-safe LP_DEAD slots in each partition (WAL-logged, AFTER the
- *      index removals in the WAL stream).
- *   7. Delete the drained pg_spanning_drainq rows.
- *
- * Returns the number of spanning index entries retired.
- */
-int64
-progresql_drain_spanning_index(Oid spanningIndexOid)
-{
-	HeapTuple	idxtup;
-	bool		isspanning;
-	Oid			rootOid;
-	Relation	rootRel;
-	List	   *allidx;
-	ListCell   *lc;
-	Oid		   *spanidx;		/* spanning index OIDs on the root */
-	List	  **idxdirty;		/* per-index dirty partseq lists */
-	int			nspan;
-	int			s;
-	List	   *partoids = NIL; /* deduped dirty partition OIDs (the union) */
-	int			npart;
-	int			i;
-	SpanningDrainEntry *entries;
-	BufferAccessStrategy bstrategy;
-	Relation	heaprel = NULL;
-	int64		retired = 0;
-
-	/* The drain writes WAL (index delitems + heap reap); not legal in recovery. */
-	if (RecoveryInProgress())
-		ereport(ERROR,
-				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
-				 errmsg("cannot drain a spanning index during recovery")));
-
-	/*
-	 * 1. Verify this is a spanning index via the syscache, taking NO lock on it
-	 * yet --- we must lock partitions before the index (see lock-order note).
-	 */
-	idxtup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(spanningIndexOid));
-	if (!HeapTupleIsValid(idxtup))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not a spanning index",
-						get_rel_name(spanningIndexOid))));
-	isspanning = IndexFormIsSpanning((Form_pg_index) GETSTRUCT(idxtup));
-	ReleaseSysCache(idxtup);
-	if (!isspanning)
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not a spanning index",
-						get_rel_name(spanningIndexOid))));
-
-	/*
-	 * 2. Resolve the partitioned root and ALL its spanning indexes.  The reap
-	 * is a shared-heap operation, so a dead slot may be freed only once EVERY
-	 * spanning index on the root has retired its entry for it (the invariant the
-	 * eager path keeps in progresql_vacuum_spanning_indexes).  We therefore
-	 * drain the whole sibling set here, not just the index that triggered us.
-	 */
-	rootOid = IndexGetRelation(spanningIndexOid, false);
-	rootRel = table_open(rootOid, AccessShareLock);
-	allidx = RelationGetIndexList(rootRel);
-	spanidx = (Oid *) palloc(list_length(allidx) * sizeof(Oid));
-	nspan = 0;
-	foreach(lc, allidx)
-	{
-		Oid			io = lfirst_oid(lc);
-		Relation	ir = index_open(io, AccessShareLock);
-
-		if (RelationIsSpanning(ir))
-			spanidx[nspan++] = io;
-		index_close(ir, AccessShareLock);
-	}
-	list_free(allidx);
-	table_close(rootRel, AccessShareLock);
-
-	if (nspan == 0)				/* defensive: the trigger index was spanning */
-	{
-		pfree(spanidx);
-		return 0;
-	}
-
-	bstrategy = GetAccessStrategy(BAS_VACUUM);
-
-	/*
-	 * 3. Snapshot each spanning index's dirty partseqs and union the partitions
-	 * they name (by OID; a partition has a different partseq in each index).
-	 * Syscache only --- no index lock yet (partitions lock first).
-	 */
-	idxdirty = (List **) palloc0(nspan * sizeof(List *));
-	for (s = 0; s < nspan; s++)
-	{
-		idxdirty[s] = SpanningDrainqListDirty(spanidx[s]);
-		foreach(lc, idxdirty[s])
-		{
-			int32		ps = lfirst_int(lc);
-			Oid			po = SpanningResolvePartseqRelidByOid(spanidx[s], ps);
-
-			if (OidIsValid(po) && !list_member_oid(partoids, po))
-				partoids = lappend_oid(partoids, po);
-		}
-	}
-
-	if (partoids == NIL)		/* nothing pending across the whole root */
-	{
-		for (s = 0; s < nspan; s++)
-			list_free(idxdirty[s]);
-		pfree(idxdirty);
-		pfree(spanidx);
-		FreeAccessStrategy(bstrategy);
-		return 0;
-	}
-
-	/*
-	 * 4. Lock partitions (SUEL, OID order) and build ONE LP_DEAD kill set per
-	 * partition.  This same per-partition set is used by every index's scan AND
-	 * by the reap, so all spanning indexes retire exactly the slots that get
-	 * freed --- no sibling's entry can outlive the reap (the #40 fix).
-	 */
-	npart = list_length(partoids);
-	entries = (SpanningDrainEntry *) palloc0(npart * sizeof(SpanningDrainEntry));
-	i = 0;
-	foreach(lc, partoids)
-	{
-		entries[i].partseq = -1;	/* per-index; resolved in the scan loop */
-		entries[i].partOid = lfirst_oid(lc);
-		entries[i].partRel = NULL;
-		entries[i].dead = NULL;
-		i++;
-	}
-	qsort(entries, npart, sizeof(SpanningDrainEntry), spanning_drain_entry_cmp);
-
-	for (i = 0; i < npart; i++)
-	{
-		/* try_table_open: a partition dropped since resolve opens as NULL. */
-		entries[i].partRel = try_table_open(entries[i].partOid,
-											ShareUpdateExclusiveLock);
-		if (entries[i].partRel == NULL)
-			continue;			/* gone; just drop its drainq rows below */
-
-		entries[i].dead =
-			spanning_drain_build_lpdead_store(entries[i].partRel, bstrategy);
-		if (heaprel == NULL)
-			heaprel = entries[i].partRel;	/* a real leaf for ivinfo.heaprel */
-	}
-
-	/*
-	 * 5. For each spanning index (SUEL, after partitions), scan it once and
-	 * delete its entries whose (partseq, TID) is in the shared kill set.
-	 * heaprel is a real leaf (not the storage-less root) so BTPageIsRecyclable's
-	 * relkind assert holds (see bt_spanning_bulkdelete / commit B1).
-	 */
-	if (heaprel != NULL)
-	{
-		for (s = 0; s < nspan; s++)
-		{
-			Relation	idxRel = try_index_open(spanidx[s],
-											   ShareUpdateExclusiveLock);
-			BTSpanningDrainKill kill;
-			int32		maxps = 0;
-			IndexVacuumInfo ivinfo;
-			IndexBulkDeleteResult *istat;
-
-			/*
-			 * The root and indexes are unlocked between the step-2 snapshot and
-			 * here, so a sibling spanning index can be dropped concurrently.
-			 * try_index_open returns NULL then; just skip it (DROP INDEX's
-			 * RemoveSpanningDrainqForIndex already cleared its drainq rows).  Its
-			 * entries are gone, so reaping below cannot orphan them.
-			 */
-			if (idxRel == NULL)
-				continue;
-
-			/* Map this index's partseq for each locked partition to its set. */
-			for (i = 0; i < npart; i++)
-			{
-				int32		ps;
-
-				if (entries[i].partRel == NULL || entries[i].dead == NULL)
-					continue;
-				ps = SpanningLookupPartseqByRelid(idxRel, entries[i].partOid);
-				if (ps > maxps)
-					maxps = ps;
-			}
-			kill.maxpartseq = maxps;
-			kill.deadbypartseq = (struct TidStore **)
-				palloc0((maxps + 1) * sizeof(struct TidStore *));
-			for (i = 0; i < npart; i++)
-			{
-				int32		ps;
-
-				if (entries[i].partRel == NULL || entries[i].dead == NULL)
-					continue;
-				ps = SpanningLookupPartseqByRelid(idxRel, entries[i].partOid);
-				if (ps >= 0 && ps <= maxps)
-					kill.deadbypartseq[ps] = (struct TidStore *) entries[i].dead;
-			}
-
-			spanning_init_ivinfo(&ivinfo, idxRel, heaprel, bstrategy);
-
-			istat = bt_spanning_drain(&ivinfo, NULL, &kill);
-			if (istat != NULL)
-			{
-				retired += istat->tuples_removed;
-				pfree(istat);
-			}
-			pfree(kill.deadbypartseq);
-			index_close(idxRel, NoLock);	/* keep SUEL until commit */
-		}
-
-		/*
-		 * 5b. Retire LOCAL-index entries for the same LP_DEAD slots before the
-		 * reap (#38).  A deferred leaf that has local indexes enqueued without
-		 * scanning any index, so its local indexes still reference the dead slots;
-		 * the reap below would orphan those entries unless we remove them first.
-		 * No-op for no-local-index leaves (RelationGetIndexList is empty).  Still
-		 * index-before-heap: ambulkdelete WAL-logs before any reap record.
-		 */
-		for (i = 0; i < npart; i++)
-		{
-			if (entries[i].partRel != NULL && entries[i].dead != NULL)
-				spanning_drain_vacuum_local_indexes(entries[i].partRel,
-													entries[i].dead, bstrategy);
-		}
-
-		/*
-		 * 6. Reap each partition's now-safe LP_DEAD slots ONCE.  Every spanning
-		 * index that maps a partition was scanned against that partition's full
-		 * LP_DEAD set above (an index that does not map it has no entries for
-		 * it), and every LOCAL index was just vacuumed against the same set, so
-		 * freeing these slots can orphan no entry --- the root-coordinated
-		 * invariant that fixes #40, extended to local-index leaves (#38).
-		 */
-		for (i = 0; i < npart; i++)
-		{
-			if (entries[i].partRel != NULL && entries[i].dead != NULL)
-				spanning_drain_reap_partition(entries[i].partRel,
-											  entries[i].dead, bstrategy);
-		}
-	}
-
-	/* 7. Drop the drained queue rows for every index we processed. */
-	for (s = 0; s < nspan; s++)
-		SpanningDrainqDeleteList(spanidx[s], idxdirty[s]);
-
-	/* Cleanup; keep all locks until commit (NoLock on close). */
-	for (i = 0; i < npart; i++)
-	{
-		if (entries[i].dead != NULL)
-			TidStoreDestroy(entries[i].dead);
-		if (entries[i].partRel != NULL)
-			table_close(entries[i].partRel, NoLock);
-	}
-	for (s = 0; s < nspan; s++)
-		list_free(idxdirty[s]);
-	pfree(idxdirty);
-	pfree(spanidx);
-	pfree(entries);
-	list_free(partoids);
-	FreeAccessStrategy(bstrategy);
-
-	return retired;
-}
-
-/*
- * pg_drain_spanning_index(regclass) -> bigint
- *		SQL entry point to force a coalesced drain of one spanning index,
- *		returning the number of dead entries retired.  Useful for tests and for
- *		operators who want to reclaim deferred spanning bloat on demand.  A
- *		core built-in: wired through the generated fmgr table from pg_proc.dat,
- *		so it needs no PG_FUNCTION_INFO_V1.
- */
-Datum
-pg_drain_spanning_index(PG_FUNCTION_ARGS)
-{
-	Oid			idxoid = PG_GETARG_OID(0);
-
-	/*
-	 * Must own the index, like brin_summarize_range and VACUUM: the drain does
-	 * WAL-logged index/heap rewrites and takes ShareUpdateExclusiveLock on
-	 * partitions, so it must not be callable by an unprivileged user.  (The
-	 * autovacuum path calls progresql_drain_spanning_index directly and is not
-	 * gated here.)
-	 */
-	if (!object_ownercheck(RelationRelationId, idxoid, GetUserId()))
-		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_INDEX, get_rel_name(idxoid));
-
-	PG_RETURN_INT64(progresql_drain_spanning_index(idxoid));
-}
-
-/*
- * progresql_rel_has_spanning_ancestor
- *
- * True if rel is a partition whose ancestor (root) carries at least one
- * ProgreSQL spanning index.  Computed once per vacuum (in heap_vacuum_rel) so
- * that a leaf with zero local indexes still runs the two-pass strategy: its
- * dead heap TIDs must be collected into dead_items (rather than reclaimed inline
- * via HEAP_PAGE_PRUNE_MARK_UNUSED_NOW) so progresql_vacuum_spanning_indexes can
- * durably retire the matching spanning-index entries before the heap is reaped.
- *
- * The spanning check reads pg_index via the syscache rather than opening each
- * index, to keep this cheap for the common (non-spanning) partition.
- */
-static bool
-progresql_rel_has_spanning_ancestor(Relation rel)
-{
-	List	   *ancestors;
-	ListCell   *lc;
-	bool		found = false;
-
-	if (!RelationCanBeSpanningLeaf(rel))
-		return false;
-
-	ancestors = progresql_spanning_ancestors(RelationGetRelid(rel));
-
-	foreach(lc, ancestors)
-	{
-		Oid			parentOid = lfirst_oid(lc);
-		Relation	parentRel;
-		List	   *indexoidlist;
-		ListCell   *il;
-
-		parentRel = table_open(parentOid, AccessShareLock);
-		indexoidlist = RelationGetIndexList(parentRel);
-
-		foreach(il, indexoidlist)
-		{
-			HeapTuple	tup;
-
-			tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(lfirst_oid(il)));
-			if (HeapTupleIsValid(tup))
-			{
-				if (IndexFormIsSpanning((Form_pg_index) GETSTRUCT(tup)))
-					found = true;
-				ReleaseSysCache(tup);
-			}
-			if (found)
-				break;
-		}
-
-		list_free(indexoidlist);
-		table_close(parentRel, AccessShareLock);
-
-		if (found)
-			break;
-	}
-
-	list_free(ancestors);
-	return found;
-}
-
 static void
 lazy_vacuum(LVRelState *vacrel)
 {
 	bool		bypass;
 
-	/*
-	 * Should not end up here with no indexes, unless this is a ProgreSQL leaf
-	 * partition that has no *local* indexes but does have a spanning index on
-	 * an ancestor to clean (see has_spanning_index).
-	 */
+	/* Should not end up here with no indexes (ProgreSQL: or spanning one) */
 	Assert(vacrel->nindexes > 0 || vacrel->has_spanning_index);
 	Assert(vacrel->lpdead_item_pages > 0);
 
@@ -3319,42 +2472,29 @@ lazy_vacuum(LVRelState *vacrel)
 	}
 
 	/*
-	 * DHR deferral (spanning_defer_vacuum on): a spanning leaf -- whether or not
-	 * it has local indexes -- enqueues this partition's dead entries for a later
-	 * coalesced drain and leaves its LP_DEAD line pointers un-reaped, instead of
-	 * scanning any index now.  No index scan and no reap happen here, so do not
-	 * bump num_index_scans.  The drain (progresql_drain_spanning_index) later
-	 * retires the matching SPANNING entries AND vacuums each leaf's LOCAL indexes
-	 * for the same dead slots, then reaps --- so the reap can orphan no entry.
-	 *
-	 * Reuse safety: an LP_DEAD slot is never handed to a new tuple (only LP_UNUSED
-	 * slots are), and has_spanning_index keeps this leaf off the MARK_UNUSED_NOW
-	 * prune fast path, so a dead slot stays un-reusable until the drain frees it.
-	 * This covers the nindexes > 0 case too (#38): the drain's local-index pass
-	 * removes the local entries before the reap, closing the local-index reuse
-	 * trap that previously confined deferral to no-local-index leaves.
-	 *
-	 * Skipped under the wraparound failsafe: that clears do_index_vacuuming, so we
-	 * already returned above (deferral, like eager spanning vacuum, is forgone).
+	 * ProgreSQL: with spanning_defer_vacuum, a leaf under a spanning index
+	 * queues its dead entries for the coalesced drain and scans no index at
+	 * all.  Its LP_DEAD slots stay un-reaped (and unreusable) until the drain
+	 * has retired both the spanning and the local entries pointing at them.
 	 */
 	if (spanning_defer_vacuum && vacrel->has_spanning_index)
 	{
-		progresql_enqueue_spanning_drain(vacrel);
+		progresql_enqueue_spanning_drain(vacrel->rel,
+										 vacrel->dead_items_info->num_items);
 		dead_items_reset(vacrel);
 		return;
 	}
 
 	/*
-	 * ProgreSQL spanning-only leaf (no local indexes), eager path: there is no
-	 * local-index pass to run and the bypass heuristic below reasons about local
-	 * indexes, so neither applies.  Retire this partition's dead entries from the
-	 * ancestor spanning indexes first (durable, WAL-logged), then reap the heap
-	 * --- index-before-heap, as the two-pass strategy requires.
+	 * ProgreSQL: a leaf whose only index is an ancestor's spanning index.  The
+	 * bypass heuristic below reasons about local indexes, so skip it: retire
+	 * the spanning entries, then reap the heap.
 	 */
 	if (vacrel->nindexes == 0)
 	{
 		Assert(vacrel->has_spanning_index);
-		progresql_vacuum_spanning_indexes(vacrel);
+		progresql_vacuum_spanning_indexes(vacrel->rel, vacrel->dead_items,
+										  vacrel->bstrategy);
 		/* count this as an index-vacuuming round for lazy_vacuum_heap_rel */
 		vacrel->num_index_scans++;
 		lazy_vacuum_heap_rel(vacrel);
@@ -3433,45 +2573,24 @@ lazy_vacuum(LVRelState *vacrel)
 		vacrel->do_index_vacuuming = false;
 
 		/*
-		 * The bypass optimization reasons about *this relation's own* indexes.
-		 * A ProgreSQL leaf partition's dead entries also live in the spanning
-		 * index on the root --- a different relation --- and leaving them there
-		 * causes false cross-partition uniqueness conflicts.  So clean the
-		 * spanning entries even when we bypass the leaf's local index
-		 * vacuuming.  dead_items is still populated here.  (We do not reap the
-		 * leaf heap in the bypass case, exactly as for a local index; the few
-		 * remaining LP_DEAD heap items wait for a later VACUUM.)
-		 *
-		 * Eager mode only: when spanning_defer_vacuum is on, a spanning leaf
-		 * already returned via the DHR enqueue path above, so this branch is
-		 * reached only with deferral off (the drain otherwise handles both the
-		 * spanning and local index retirement plus the reap).
+		 * ProgreSQL: the bypass reasons about this relation's own indexes.
+		 * Its dead entries in an ancestor's spanning index would raise false
+		 * uniqueness conflicts, so retire those regardless.  The heap is not
+		 * reaped, exactly as for a bypassed local index.
 		 */
 		if (vacrel->has_spanning_index)
-			progresql_vacuum_spanning_indexes(vacrel);
+			progresql_vacuum_spanning_indexes(vacrel->rel, vacrel->dead_items,
+											  vacrel->bstrategy);
 	}
 	else if (lazy_vacuum_all_indexes(vacrel))
 	{
 		/*
-		 * We successfully completed a round of (local) index vacuuming.
-		 *
-		 * For ProgreSQL leaf partitions, also retire dead entries from the
-		 * spanning indexes on ancestor roots.  This must happen BEFORE the heap
-		 * reap below: the two-pass strategy requires every index entry that
-		 * references a dead heap TID to be durably removed before that heap line
-		 * pointer is set LP_UNUSED, so a crash can never leave a spanning entry
-		 * pointing at a slot that a later insert reuses.  dead_items is still
-		 * populated here.
+		 * We successfully completed a round of index vacuuming.  Do related
+		 * heap vacuuming now.
 		 */
-		/*
-		 * Eager mode only, as in the bypass branch above: with spanning_defer_
-		 * vacuum on the leaf returned via the DHR enqueue path, so reaching here
-		 * means deferral is off and we retire spanning entries eagerly.
-		 */
-		if (vacrel->has_spanning_index)
-			progresql_vacuum_spanning_indexes(vacrel);
-
-		/* Do related heap vacuuming now. */
+		if (vacrel->has_spanning_index) /* ProgreSQL: like any index */
+			progresql_vacuum_spanning_indexes(vacrel->rel, vacrel->dead_items,
+											  vacrel->bstrategy);
 		lazy_vacuum_heap_rel(vacrel);
 	}
 	else
