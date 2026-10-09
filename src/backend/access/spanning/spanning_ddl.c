@@ -18,31 +18,34 @@
  */
 #include "postgres.h"
 
-#include "fmgr.h"
 #include "access/genam.h"
 #include "access/relation.h"
-#include "access/skey.h"
 #include "access/stratnum.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/toast_compression.h"
 #include "access/xact.h"
+#include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_am.h"
 #include "catalog/partition.h"
+#include "catalog/pg_constraint.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_index_partition.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_spanning_drainq.h"
-#include "executor/executor.h"
-#include "executor/tuptable.h"
-#include "partitioning/partdesc.h"
+#include "catalog/pg_spanning_seq.h"
+#include "catalog/pg_type.h"
+#include "commands/defrem.h"
+#include "fmgr.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
-#include "utils/array.h"
-#include "utils/builtins.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -86,6 +89,131 @@ RelidIsSpanningIndex(Oid indexOid)
 	result = IndexFormIsSpanning((Form_pg_index) GETSTRUCT(tup));
 	ReleaseSysCache(tup);
 	return result;
+}
+
+/*
+ * SpanningCheckIndexStmt
+ *		Reject a GLOBAL index that cannot be a spanning index, with a clear error
+ *		rather than a confusing downstream failure.
+ *
+ * The root may be a declaratively partitioned table, or an ordinary table that
+ * is or will become an inheritance root: children need not exist yet, since the
+ * natural order creates the root with its key first and adds children after,
+ * each backfilled as it joins.
+ *
+ * CONCURRENTLY defers the build to phases that populate an index from its own
+ * relation, where a spanning index's rows are not; stock refuses it on a
+ * partitioned table already, and an inheritance root is refused here.
+ */
+void
+SpanningCheckIndexStmt(Relation rel, IndexStmt *stmt, bool exclusion,
+					   bool concurrent)
+{
+	if (rel->rd_rel->relkind != RELKIND_RELATION &&
+		rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+				 errmsg("GLOBAL index is only supported on ordinary or partitioned tables")));
+	if (rel->rd_rel->relispartition)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+				 errmsg("GLOBAL index must be created on the partitioned root, not on a partition")));
+	if (exclusion)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GLOBAL is not supported for exclusion constraints")));
+	if (!stmt->unique && !stmt->primary)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GLOBAL is only supported for UNIQUE or PRIMARY KEY indexes")));
+	if (concurrent)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot create a spanning (GLOBAL) index concurrently"),
+				 errhint("Use CREATE INDEX without CONCURRENTLY.")));
+}
+
+/*
+ * SpanningAddPartseqColumn
+ *		Append the partseq discriminator to a spanning index being defined, as
+ *		the key column after the user keys and before any INCLUDE columns.
+ *
+ * Its value carrier is the tableoid system-attribute slot, so indkey records
+ * it there; every write overwrites the value with the leaf's partseq, and
+ * SpanningPartseqAttribute gives it an int4 shape.  The per-attribute arrays
+ * are sized to the total column count and grow and shift with it.
+ */
+void
+SpanningAddPartseqColumn(IndexInfo *indexInfo, Oid **collationIds,
+						 Oid **opclassIds, int16 **coloptions,
+						 Datum **opclassOptions, List **indexColNames)
+{
+	int			nkey = indexInfo->ii_NumIndexKeyAttrs;
+	int			total = indexInfo->ii_NumIndexAttrs;	/* key + INCLUDE */
+
+	Assert(total < INDEX_MAX_KEYS);
+
+	indexInfo->ii_NumUniqKeyAtts = nkey;
+
+	*collationIds = repalloc(*collationIds, (total + 1) * sizeof(Oid));
+	*opclassIds = repalloc(*opclassIds, (total + 1) * sizeof(Oid));
+	*coloptions = repalloc(*coloptions, (total + 1) * sizeof(int16));
+	*opclassOptions = repalloc(*opclassOptions, (total + 1) * sizeof(Datum));
+
+	for (int j = total; j > nkey; j--)
+	{
+		indexInfo->ii_IndexAttrNumbers[j] = indexInfo->ii_IndexAttrNumbers[j - 1];
+		(*collationIds)[j] = (*collationIds)[j - 1];
+		(*opclassIds)[j] = (*opclassIds)[j - 1];
+		(*coloptions)[j] = (*coloptions)[j - 1];
+		(*opclassOptions)[j] = (*opclassOptions)[j - 1];
+	}
+
+	indexInfo->ii_IndexAttrNumbers[nkey] = TableOidAttributeNumber;
+	indexInfo->ii_NumIndexKeyAttrs = nkey + 1;
+	indexInfo->ii_NumIndexAttrs = total + 1;
+	(*collationIds)[nkey] = InvalidOid;
+	(*opclassIds)[nkey] = GetDefaultOpClass(INT4OID, BTREE_AM_OID);
+	(*coloptions)[nkey] = 0;
+	(*opclassOptions)[nkey] = (Datum) 0;
+	*indexColNames = list_insert_nth(*indexColNames, nkey, "partseq");
+}
+
+/*
+ * SpanningPartseqAttribute
+ *		The pg_attribute shape of a spanning index's trailing partseq column.
+ *		It occupies the tableoid system-attribute slot in indkey, but holds an
+ *		int4 sequence number, compared with int4_ops; int4 and oid are
+ *		byte-identical on disk.
+ */
+const FormData_pg_attribute *
+SpanningPartseqAttribute(void)
+{
+	static const FormData_pg_attribute attr = {
+		.atttypid = INT4OID,
+		.attlen = sizeof(int32),
+		.atttypmod = -1,
+		.attbyval = true,
+		.attalign = TYPALIGN_INT,
+		.attstorage = TYPSTORAGE_PLAIN,
+		.attcompression = InvalidCompressionMethod,
+	};
+
+	return &attr;
+}
+
+/*
+ * RemoveSpanningIndexCatalogs
+ *		Drop a spanning index's partseq map, partseq counter and drain-queue
+ *		rows, so none dangles against a recycled OID.  A no-op for any other
+ *		index.  Called from index_drop.
+ */
+void
+RemoveSpanningIndexCatalogs(Oid indexOid)
+{
+	RemoveSpanningPartitionMapForIndex(indexOid);
+	RemoveSpanningDrainqForIndex(indexOid);
+	RemoveSpanningSeqForIndex(indexOid);
 }
 
 /*
@@ -175,17 +303,11 @@ pg_index_global_columns(PG_FUNCTION_ARGS)
  *
  * Retirement marks the matching index entries LP_DEAD (see
  * spanning_retire_entries below).  An LP_DEAD page hint is NOT transactional:
- * once set it survives a ROLLBACK.  Doing it inline during DETACH / DROP /
- * TRUNCATE was therefore unsafe -- if the command's transaction aborted, the
- * catalog changes rolled back (partition stays attached, rows return) but the
- * hints did not, leaving a live partition's keys invisible to
- * _bt_check_unique.  Cross-partition uniqueness was then silently unenforced
- * (a duplicate could be inserted into another partition).
- *
- * Fix: queue (indexOid, partseq) during the command and perform the actual
- * LP_DEAD marking from an XACT_EVENT_PRE_COMMIT callback, so it happens only
- * if the transaction commits.  An aborting (sub)transaction discards its
- * queued entries, leaving the index untouched.
+ * once set it survives a ROLLBACK, which would leave a still-attached
+ * partition's keys invisible to _bt_check_unique.  So (indexOid, partseq) is
+ * queued during the command and marked from an XACT_EVENT_PRE_COMMIT callback,
+ * only if the transaction commits; an aborting (sub)transaction discards its
+ * queued entries.
  *
  * Caveats (both conservative -- they over-enforce or no-op, never corrupt):
  *  - Marking is deferred to commit, so within the SAME transaction a DETACH/DROP
@@ -378,19 +500,28 @@ spanning_retire_entries(Oid indexOid, int32 partseq)
  *
  * drop_map: DROP/DETACH/NO INHERIT pass true, deleting the relation's partseq
  * map rows; TRUNCATE passes false, re-mapping it to a fresh partseq (below).
+ *
+ * parentRel: the parent being left (DETACH, NO INHERIT), whose ancestry is
+ * walked instead of partRel's -- a concurrent DETACH has already marked that
+ * link detach-pending, which partRel's own ancestor walk does not follow.
+ * NULL otherwise.
  */
 void
-progresql_clean_spanning_indexes_for_partition(Relation partRel, bool drop_map)
+progresql_clean_spanning_indexes_for_partition(Relation partRel,
+											   Relation parentRel,
+											   bool drop_map)
 {
 	List	   *ancestors;
 	ListCell   *lc;
 	Oid			partOid = RelationGetRelid(partRel);
 
-	/* only a relation participating in a hierarchy can sit under a spanning root */
-	if (!RelationCanBeSpanningLeaf(partRel))
+	if (parentRel != NULL)
+		ancestors = lcons_oid(RelationGetRelid(parentRel),
+							  progresql_spanning_ancestors(RelationGetRelid(parentRel)));
+	else if (RelationCanBeSpanningLeaf(partRel))
+		ancestors = progresql_spanning_ancestors(partOid);
+	else
 		return;
-
-	ancestors = progresql_spanning_ancestors(partOid);
 
 	foreach(lc, ancestors)
 	{
@@ -408,14 +539,9 @@ progresql_clean_spanning_indexes_for_partition(Relation partRel, bool drop_map)
 			Relation		idxRel;
 			int32			partseq;
 
-			idxRel = index_open(indexOid, RowExclusiveLock);
-
-			/* Only spanning indexes. */
-			if (!RelationIsSpanning(idxRel))
-			{
-				index_close(idxRel, RowExclusiveLock);
+			if (!RelidIsSpanningIndex(indexOid))
 				continue;
-			}
+			idxRel = index_open(indexOid, RowExclusiveLock);
 
 			/*
 			 * Resolve this partition's index-local partseq while its map row
@@ -481,17 +607,8 @@ progresql_clean_spanning_indexes_for_partition(Relation partRel, bool drop_map)
 	list_free(ancestors);
 
 	/*
-	 * C1: for DROP/DETACH, now that every spanning index's entries for this
-	 * partition have been retired, drop the partition's partseq map rows.  This
-	 * runs LAST so the per-index partseq lookups above still see the map;
-	 * deleting it earlier would leave the entry scans unable to find the
-	 * partseq.  Removing the rows keeps indpartrelid from dangling (or aliasing
-	 * a future OID reuse).
-	 *
-	 * TRUNCATE (drop_map=false) keeps the partition attached but has already
-	 * re-mapped it to a fresh partseq per index inside the loop above (so the
-	 * truncated heap's stale entries become unresolvable, the crash-safe
-	 * analogue of DETACH); there is nothing left to drop here.
+	 * Drop the partseq map rows last, so the lookups above still see them.
+	 * TRUNCATE has already re-mapped the relation inside the loop.
 	 */
 	if (drop_map)
 		RemoveSpanningPartitionMapForPartition(partOid);
@@ -692,7 +809,7 @@ spanning_backfill_leaf(Relation idxRel, IndexInfo *idxInfo,
 	 * invalidate the partitioned root but not its leaves, so a backend that
 	 * cached a leaf's rd_hotblockingattr BEFORE this build would keep the stale
 	 * (pre-spanning) set, treat a spanning-key UPDATE as HOT, drop the spanning
-	 * entry, and silently break cross-partition uniqueness (#42).  This also
+	 * entry, and silently break cross-partition uniqueness.  This also
 	 * re-arms the executor maintenance hook for subsequent DML on the leaf.
 	 */
 	CacheInvalidateRelcacheByRelid(leafOid);
@@ -704,15 +821,10 @@ spanning_backfill_leaf(Relation idxRel, IndexInfo *idxInfo,
 /*
  * progresql_backfill_spanning_indexes_for_attached_partition
  *
- * After ATTACH PARTITION, walk all spanning indexes on partitioned-root
- * ancestors of attachrel and insert (user_columns..., attachrel_oid) keys
- * for each existing row in attachrel.  Without this step, BUG C: rows
- * already in the attached partition are absent from the spanning index,
- * so cross-partition uniqueness checks miss them.
- *
- * Called from ATExecAttachPartition immediately after
- * AttachPartitionEnsureIndexes, while pg_inherits already has the new
- * row so get_partition_ancestors can find ancestor roots.
+ * When a relation joins a hierarchy (ATTACH PARTITION, INHERIT, CREATE TABLE
+ * ... PARTITION OF / INHERITS), give every storage-bearing leaf of its subtree
+ * a partseq in each spanning index above it and enter its existing rows.
+ * Called once pg_inherits has the new row, which the ancestor walk needs.
  */
 void
 progresql_backfill_spanning_indexes_for_attached_partition(Relation attachrel)
@@ -779,13 +891,9 @@ spanning_backfill_into_ancestors(Relation attachrel, List *leafoids)
 			List	   *rootPredicate;
 			ListCell   *ll;
 
-			idxRel = index_open(indexOid, RowExclusiveLock);
-
-			if (!RelationIsSpanning(idxRel))
-			{
-				index_close(idxRel, RowExclusiveLock);
+			if (!RelidIsSpanningIndex(indexOid))
 				continue;
-			}
+			idxRel = index_open(indexOid, RowExclusiveLock);
 
 			/*
 			 * A spanning index describes rows in every relation it covers, so
@@ -877,40 +985,22 @@ progresql_rebuild_spanning_for_rewritten_partition(Oid relid)
 	if (rel == NULL)
 		return;
 
-	/*
-	 * Only a storage-bearing leaf can sit under a spanning root -- but a leaf is
-	 * a declarative partition OR an inheritance child, exactly as
-	 * progresql_clean_spanning_indexes_for_partition already tests.  Keying this
-	 * on relispartition alone skipped every inheritance child, leaving its
-	 * entries pointing at pre-rewrite TIDs: the uniqueness probe would then
-	 * follow one into a block the compaction had removed and raise a bare
-	 * "could not read blocks" error from an ordinary INSERT, and a deleted key
-	 * could never be reused.
-	 */
+	/* A storage-bearing leaf: a declarative partition or inheritance child. */
 	if (rel->rd_rel->relkind == RELKIND_RELATION &&
 		RelationCanBeSpanningLeaf(rel))
 	{
 		/*
-		 * Retire this leaf's existing entries before re-inserting.  Previously
-		 * only the partseq *mapping* was dropped, which left the old entries in
-		 * the tree under a partseq that no longer resolved: inert (the probe
-		 * skips an unresolvable partseq) but permanent, so every rewrite added a
-		 * full set and the index grew without bound -- 300 rows became 600
-		 * entries, then 900.  Retirement is queued and applied at pre-commit,
-		 * and the backfill below allocates a *fresh* partseq because the map was
-		 * dropped, so the queued retirement can never reach the new entries.
+		 * Retire this leaf's entries, so they do not accumulate across
+		 * rewrites.  Retirement is applied at pre-commit, and the backfill
+		 * below allocates a fresh partseq because the map was dropped, so it
+		 * can never reach the new entries.
 		 */
-		progresql_clean_spanning_indexes_for_partition(rel, true);
+		progresql_clean_spanning_indexes_for_partition(rel, NULL, true);
 		CommandCounterIncrement();	/* make the map delete visible to the backfill */
 
 		/*
-		 * Only THIS relation was rewritten, so only its entries were retired
-		 * above and only its entries may be re-inserted.  Passing the subtree
-		 * here (as the join path does) made every rewrite of a relation with
-		 * descendants fail: the descendants keep their partseq, so re-inserting
-		 * their unchanged entries collides with itself and raises a spurious
-		 * duplicate-key error.  VACUUM FULL, CLUSTER and a rewriting ALTER TABLE
-		 * were all unusable on a multi-level tree because of it.
+		 * Only this relation was rewritten, so only its entries are re-entered;
+		 * its descendants keep their partseq and their entries.
 		 */
 		spanning_backfill_into_ancestors(rel,
 										 list_make1_oid(RelationGetRelid(rel)));
@@ -1015,4 +1105,154 @@ BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId,
 	index_close(idxRel, RowExclusiveLock);
 
 	return brokenHotChain;
+}
+
+/*
+ * progresql_check_spanning_persistence
+ *
+ * A spanning (GLOBAL) index describes rows in every relation of its hierarchy,
+ * not only the relation it lives on, so the index and everything it covers must
+ * share one persistence.  Stock keeps the analogous invariant for foreign keys
+ * (a permanent table may not reference an unlogged one) and gets the index case
+ * for free, because an ordinary index only ever describes its own table and
+ * changes persistence with it.
+ *
+ * SET LOGGED / UNLOGGED does not recurse through an inheritance hierarchy, so
+ * changing one member leaves the index and the rows it covers disagreeing, and
+ * the result is unsound in whichever direction the mismatch runs:
+ *
+ *   unlogged index over logged leaves -- crash recovery truncates the index
+ *   while every leaf keeps its rows.  The index comes back EMPTY with its
+ *   partseq map and spanning marker intact, so nothing looks wrong, and
+ *   cross-partition uniqueness is silently unenforced.
+ *
+ *   logged index over unlogged leaves -- recovery truncates the leaf and the
+ *   index keeps entries for rows that no longer exist, so a key that is gone
+ *   still collides.
+ *
+ * A declarative root cannot reach either state: stock already refuses to make a
+ * partitioned table unlogged.  This is the inheritance counterpart.
+ *
+ * Refuse the change.  A hierarchy really does need one persistence throughout,
+ * which means dropping the spanning index, changing every member, and
+ * recreating it.
+ */
+void
+progresql_check_spanning_persistence(Relation rel)
+{
+	Oid			relid = RelationGetRelid(rel);
+	List	   *roots;
+
+	/*
+	 * A leaf beneath a spanning root: only this relation would move, so its
+	 * rows would end up described by an index of a different persistence.
+	 */
+	roots = progresql_spanning_roots(relid);
+	if (roots != NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot change logged status of table \"%s\" because a spanning (GLOBAL) index on \"%s\" covers it",
+						RelationGetRelationName(rel),
+						get_rel_name(linitial_oid(roots))),
+				 errdetail("A spanning index and every table it covers must have the same persistence."),
+				 errhint("Drop the spanning index, change every table in the hierarchy, then recreate the index."),
+				 errtable(rel)));
+
+	/*
+	 * The root carrying the index: the index moves with it, so every other
+	 * relation in the hierarchy would be left behind.  A hierarchy of one is
+	 * fine -- index and table move together and nothing else is covered.
+	 */
+	if (RelationHasSpanningIndex(rel))
+	{
+		List	   *members = find_all_inheritors(relid, AccessShareLock, NULL);
+		bool		coversOthers = list_length(members) > 1;
+
+		list_free(members);
+
+		if (coversOthers)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot change logged status of table \"%s\" because its spanning (GLOBAL) index covers other tables",
+							RelationGetRelationName(rel)),
+					 errdetail("A spanning index and every table it covers must have the same persistence."),
+					 errhint("Drop the spanning index, change every table in the hierarchy, then recreate the index."),
+					 errtable(rel)));
+	}
+}
+
+/*
+ * progresql_remove_referenced_fks_from_child
+ *
+ * The counterpart of progresql_clone_referenced_fks_to_child: undo, on the way
+ * out, what joining a spanning tree did on the way in.
+ *
+ * A child that joins acquires the referenced-side clone of every foreign key
+ * targeting a spanning ancestor.  Nothing removed them when it left, so
+ * ALTER TABLE ... NO INHERIT left the departing child still referenced by every
+ * such clone.  The child then could not be dropped: DROP TABLE reported the
+ * clone's PARENT constraint as dependent (a clone is an internal dependency of
+ * its parent, so the dependency walker names the owner), and CASCADE therefore
+ * dropped that parent along with every one of its clones on other tables --
+ * silently removing referential integrity from tables unrelated to the one being
+ * dropped.  A child could not leave the way a declarative partition can DETACH.
+ *
+ * This mirrors what DetachPartitionFinalize does for a partition: un-parent each
+ * clone, drop the internal dependency that makes it undroppable on its own, then
+ * delete it.
+ *
+ * NB: it deliberately does NOT use GetParentedForeignKeyRefs().  That helper
+ * early-returns NIL for a relation with no indexes of its own -- a sound
+ * assumption for declarative partitioning, where the parent's index is cloned to
+ * every partition, and false for a spanning tree, where the index lives on the
+ * ROOT and a leaf commonly has no local index at all.  Reusing it here would
+ * have found nothing and silently left the clones in place.
+ */
+void
+progresql_remove_referenced_fks_from_child(Relation childRel)
+{
+	Relation	pg_constraint;
+	SysScanDesc scan;
+	ScanKeyData key[2];
+	HeapTuple	tuple;
+	List	   *clones = NIL;
+	ListCell   *cell;
+
+	ScanKeyInit(&key[0], Anum_pg_constraint_confrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(RelationGetRelid(childRel)));
+	ScanKeyInit(&key[1], Anum_pg_constraint_contype, BTEqualStrategyNumber,
+				F_CHAREQ, CharGetDatum(CONSTRAINT_FOREIGN));
+
+	pg_constraint = table_open(ConstraintRelationId, AccessShareLock);
+	/* seqscan, as GetParentedForeignKeyRefs also notes: no usable index here */
+	scan = systable_beginscan(pg_constraint, InvalidOid, true, NULL, 2, key);
+	while ((tuple = systable_getnext(scan)) != NULL)
+	{
+		Form_pg_constraint conform = (Form_pg_constraint) GETSTRUCT(tuple);
+
+		/* only clones -- a standalone FK aimed at this child is the user's own */
+		if (!OidIsValid(conform->conparentid))
+			continue;
+
+		clones = lappend_oid(clones, conform->oid);
+	}
+	systable_endscan(scan);
+	table_close(pg_constraint, AccessShareLock);
+
+	foreach(cell, clones)
+	{
+		Oid				constrOid = lfirst_oid(cell);
+		ObjectAddress	constraint;
+
+		ConstraintSetParentConstraint(constrOid, InvalidOid, InvalidOid);
+		deleteDependencyRecordsForClass(ConstraintRelationId, constrOid,
+										ConstraintRelationId,
+										DEPENDENCY_INTERNAL);
+		CommandCounterIncrement();
+
+		ObjectAddressSet(constraint, ConstraintRelationId, constrOid);
+		performDeletion(&constraint, DROP_RESTRICT, 0);
+	}
+
+	list_free(clones);
 }

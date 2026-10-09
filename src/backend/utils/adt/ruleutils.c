@@ -2431,8 +2431,7 @@ pg_get_constraintdef_worker(Oid constraintId, bool fullCommand,
 				 * rendered key list, and the GLOBAL marker must be emitted.
 				 */
 				nuniqatts = ((Form_pg_index) GETSTRUCT(indtup))->indnuniqatts;
-				if (nuniqatts > 0)
-					spanning_constraint = true;
+				spanning_constraint = (nuniqatts > 0);
 
 				appendStringInfoChar(&buf, '(');
 

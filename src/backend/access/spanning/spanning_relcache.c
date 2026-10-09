@@ -271,34 +271,25 @@ progresql_add_spanning_hotblocking_attrs(Relation relation,
 }
 
 /*
- * progresql_leaf_has_spanning_ancestor
+ * progresql_spanning_roots
  *
- * Cheap predicate: true if relation is a leaf partition that has at least one
- * spanning (GLOBAL) index on an ancestor root.  Used to keep
- * RelationGetIndexAttrBitmap from taking its "no local indexes" fast-path
- * exits for such a leaf, since its hot-blocking set is non-empty even though it
- * owns no local index.  Catalog scans only; early-exits on first match.
+ * The ancestors of relid that carry a spanning (GLOBAL) index: the roots whose
+ * spanning indexes cover it.  Catalog scans only; caller frees the list.
  */
-bool
-progresql_leaf_has_spanning_ancestor(Relation relation)
+List *
+progresql_spanning_roots(Oid relid)
 {
-	List	   *ancestors;
-	ListCell   *lc;
+	List	   *ancestors = progresql_spanning_ancestors(relid);
+	List	   *roots = NIL;
 	Relation	pg_index_rel;
-	bool		found = false;
 
-	if (!RelationCanBeSpanningLeaf(relation))
-		return false;
-
-	ancestors = progresql_spanning_ancestors(RelationGetRelid(relation));
 	if (ancestors == NIL)
-		return false;
+		return NIL;
 
 	pg_index_rel = table_open(IndexRelationId, AccessShareLock);
 
-	foreach(lc, ancestors)
+	foreach_oid(parentOid, ancestors)
 	{
-		Oid			parentOid = lfirst_oid(lc);
 		ScanKeyData skey;
 		SysScanDesc scan;
 		HeapTuple	tup;
@@ -311,18 +302,36 @@ progresql_leaf_has_spanning_ancestor(Relation relation)
 		{
 			if (IndexFormIsSpanning((Form_pg_index) GETSTRUCT(tup)))
 			{
-				found = true;
+				roots = lappend_oid(roots, parentOid);
 				break;
 			}
 		}
 		systable_endscan(scan);
-		if (found)
-			break;
 	}
 
 	table_close(pg_index_rel, AccessShareLock);
 	list_free(ancestors);
-	return found;
+	return roots;
+}
+
+/*
+ * progresql_leaf_has_spanning_ancestor
+ *
+ * True if relation is covered by a spanning index on an ancestor.  Keeps
+ * RelationGetIndexAttrBitmap from taking its "no local indexes" fast-path exits
+ * for such a leaf, whose hot-blocking set is non-empty though it owns no index.
+ */
+bool
+progresql_leaf_has_spanning_ancestor(Relation relation)
+{
+	List	   *roots;
+
+	if (!RelationCanBeSpanningLeaf(relation))
+		return false;
+
+	roots = progresql_spanning_roots(RelationGetRelid(relation));
+	list_free(roots);
+	return roots != NIL;
 }
 
 /*
@@ -339,7 +348,7 @@ progresql_leaf_has_spanning_ancestor(Relation relation)
  *
  * The answer changes only when a spanning index is added to or dropped from this
  * relation or an ancestor.  Spanning-index BUILD/ATTACH explicitly invalidate the
- * relevant leaf relcaches (#42), so an added index is tracked promptly; a DROP
+ * relevant leaf relcaches, so an added index is tracked promptly; a DROP
  * does NOT, so a stale "true" can linger until the leaf relcache is invalidated
  * for some other reason.  That is fail-safe: the per-insert maintenance hook
  * re-resolves the ancestor/index set every statement (spanning_exec.c) and
@@ -373,24 +382,27 @@ RelationHasSpanningAncestor(Relation relation)
 bool
 RelationHasSpanningIndex(Relation relation)
 {
+	return OidIsValid(RelationGetSpanningIndex(relation));
+}
+
+/*
+ * RelationGetSpanningIndex
+ *		The OID of one of relation's own spanning indexes, or InvalidOid.
+ */
+Oid
+RelationGetSpanningIndex(Relation relation)
+{
 	List	   *indexoidlist = RelationGetIndexList(relation);
-	ListCell   *lc;
-	bool		found = false;
+	Oid			result = InvalidOid;
 
-	foreach(lc, indexoidlist)
+	foreach_oid(indexOid, indexoidlist)
 	{
-		HeapTuple	tup = SearchSysCache1(INDEXRELID,
-										  ObjectIdGetDatum(lfirst_oid(lc)));
-
-		if (HeapTupleIsValid(tup))
+		if (RelidIsSpanningIndex(indexOid))
 		{
-			if (IndexFormIsSpanning((Form_pg_index) GETSTRUCT(tup)))
-				found = true;
-			ReleaseSysCache(tup);
-		}
-		if (found)
+			result = indexOid;
 			break;
+		}
 	}
 	list_free(indexoidlist);
-	return found;
+	return result;
 }

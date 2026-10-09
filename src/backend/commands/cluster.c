@@ -1516,13 +1516,8 @@ finish_heap_swap(Oid OIDOldHeap, Oid OIDNewHeap,
 	reindex_relation(NULL, OIDOldHeap, reindex_flags, &reindex_params);
 
 	/*
-	 * ProgreSQL: rebuild the spanning (GLOBAL) index entries for a rewritten
-	 * leaf partition.  reindex_relation above only rebuilt the leaf's own local
-	 * indexes; the spanning index lives on the partitioned root and is left
-	 * pointing at the freed old storage (stale TIDs) with the relocated tuples
-	 * unindexed.  This re-maps the leaf to a fresh partseq and backfills entries
-	 * for the new TIDs.  No-op for non-partitions and non-spanning trees; skipped
-	 * for system catalogs (never partitions of a spanning root).
+	 * ProgreSQL: reindex_relation rebuilt only the relation's own indexes.
+	 * Re-enter its rows, at their new TIDs, in the spanning indexes above it.
 	 */
 	if (!is_system_catalog)
 		progresql_rebuild_spanning_for_rewritten_partition(OIDOldHeap);

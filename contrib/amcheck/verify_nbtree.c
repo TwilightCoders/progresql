@@ -26,6 +26,7 @@
 #include "access/heaptoast.h"
 #include "access/htup_details.h"
 #include "access/nbtree.h"
+#include "access/spanning.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
@@ -33,11 +34,9 @@
 #include "verify_common.h"
 #include "catalog/index.h"
 #include "catalog/pg_am.h"
-#include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_index_partition.h"
 #include "catalog/pg_inherits.h"
-#include "access/spanning.h"
-#include "utils/rel.h"
+#include "catalog/pg_opfamily_d.h"
 #include "common/pg_prng.h"
 #include "lib/bloomfilter.h"
 #include "miscadmin.h"
@@ -45,6 +44,7 @@
 #include "storage/smgr.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
+#include "utils/rel.h"
 #include "utils/snapmgr.h"
 
 
@@ -2809,12 +2809,12 @@ bt_spanning_check_heapallindexed(BtreeCheckState *state, IndexInfo *indexinfo)
 		Relation		leafRel;
 		TableScanDesc	scan;
 
-		leafRel = table_open(leafOid, AccessShareLock);
+		leafRel = table_open(leafOid, NoLock);	/* locked by find_all_inheritors */
 
 		/* only storage-bearing relations hold rows of their own */
 		if (leafRel->rd_rel->relkind != RELKIND_RELATION)
 		{
-			table_close(leafRel, AccessShareLock);
+			table_close(leafRel, NoLock);
 			continue;
 		}
 
@@ -2843,7 +2843,7 @@ bt_spanning_check_heapallindexed(BtreeCheckState *state, IndexInfo *indexinfo)
 								RelationGetRelationName(leafRel),
 								RelationGetRelationName(state->rel)),
 						 errdetail("Its rows cannot be covered by the index, so cross-partition uniqueness is not enforced for them.")));
-			table_close(leafRel, AccessShareLock);
+			table_close(leafRel, NoLock);
 			continue;
 		}
 
@@ -2861,7 +2861,7 @@ bt_spanning_check_heapallindexed(BtreeCheckState *state, IndexInfo *indexinfo)
 		table_index_build_scan(leafRel, state->rel, indexinfo, true, false,
 							   bt_tuple_present_callback, state, scan);
 
-		table_close(leafRel, AccessShareLock);
+		table_close(leafRel, NoLock);
 	}
 
 	list_free(leafoids);
@@ -2953,13 +2953,9 @@ bt_tuple_present_callback(Relation index, ItemPointer tid, Datum *values,
 	/* Probe Bloom filter -- tuple should be present */
 	if (bloom_lacks_element(state->filter, (unsigned char *) norm,
 							IndexTupleSize(norm)))
+		/* ProgreSQL: for a spanning index, name the leaf the TID is in */
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
-		/*
-		 * ProgreSQL: for a spanning index, name the LEAF the tuple is in rather
-		 * than the root -- a TID means nothing without knowing which of a tree's
-		 * tables it addresses, and the root often holds no rows at all.
-		 */
 				 errmsg("heap tuple (%u,%u) from table \"%s\" lacks matching index tuple within index \"%s\"",
 						ItemPointerGetBlockNumber(&(itup->t_tid)),
 						ItemPointerGetOffsetNumber(&(itup->t_tid)),

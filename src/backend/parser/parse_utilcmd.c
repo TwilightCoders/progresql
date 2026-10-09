@@ -34,7 +34,6 @@
 #include "catalog/namespace.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_collation.h"
-#include "catalog/pg_index.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_opclass.h"
 #include "catalog/pg_operator.h"
@@ -2519,19 +2518,8 @@ transformIndexConstraint(Constraint *constraint, CreateStmtContext *cxt)
 		indclass = (oidvector *) DatumGetPointer(indclassDatum);
 
 		/*
-		 * ProgreSQL: a spanning (GLOBAL) index's user-facing key is its leading
-		 * indnuniqatts columns.  indnkeyatts additionally counts the trailing
-		 * partseq discriminator, which is an internal system column (tableoid)
-		 * with no default opclass -- so walking indnkeyatts here examined it as
-		 * though it were a user key column and rejected every spanning index
-		 * with "column number N does not have default sorting behavior", and
-		 * had it passed it would have produced UNIQUE (userkey, tableoid)
-		 * rather than the declared UNIQUE (userkey) GLOBAL.
-		 *
-		 * That left no way to promote an existing spanning index to a
-		 * constraint: ADD CONSTRAINT ... UNIQUE (...) GLOBAL works but builds a
-		 * second index, which on a large tree is an index build under
-		 * concurrent writes rather than a catalog change.
+		 * ProgreSQL: a spanning index's declared key is its leading
+		 * indnuniqatts columns; the trailing partseq is internal.
 		 */
 		nkeyatts = IndexFormIsSpanning(index_form) ?
 			index_form->indnuniqatts : index_form->indnkeyatts;

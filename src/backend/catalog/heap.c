@@ -1894,7 +1894,7 @@ heap_drop_with_catalog(Oid relid)
 	 * ProgreSQL: retire spanning index entries that point into this relation,
 	 * and its partseq map rows, while pg_inherits still links it to the root.
 	 */
-	progresql_clean_spanning_indexes_for_partition(rel, true);
+	progresql_clean_spanning_indexes_for_partition(rel, NULL, true);
 
 	/*
 	 * Schedule unlinking of the relation's physical files at commit.

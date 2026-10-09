@@ -45,9 +45,6 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_description.h"
-#include "catalog/pg_index_partition.h"
-#include "catalog/pg_spanning_drainq.h"
-#include "catalog/pg_spanning_seq.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_opclass.h"
 #include "catalog/pg_operator.h"
@@ -56,7 +53,6 @@
 #include "catalog/pg_type.h"
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
-#include "commands/defrem.h"
 #include "commands/event_trigger.h"
 #include "commands/progress.h"
 #include "commands/tablecmds.h"
@@ -347,57 +343,26 @@ ConstructTupleDescriptor(Relation heapRelation,
 			/* Simple index column */
 			const FormData_pg_attribute *from;
 
-			/*
-			 * ProgreSQL: the spanning index's trailing key column carries the
-			 * int32 partseq discriminator in the tableoid system-attribute slot
-			 * (attno -6).  Present it as an honest int4 "partseq" column rather
-			 * than copying the oid type from SystemAttributeDefinition: the value
-			 * stored is an int32 partseq, the opclass is int4_ops, and the DDL
-			 * cleanup scankey uses F_INT4EQ, so the catalog attribute type must
-			 * agree.  int4 and oid are byte-identical on disk (4-byte, byval,
-			 * int-aligned), so the index tuple layout is unchanged.
-			 */
 			if (atnum == TableOidAttributeNumber &&
-				indexInfo->ii_NumUniqKeyAtts > 0 &&
-				i == numkeyatts - 1)
-			{
-				to->atttypid = INT4OID;
-				to->attlen = sizeof(int32);
-				to->attndims = 0;
-				to->atttypmod = -1;
-				to->attbyval = true;
-				to->attalign = TYPALIGN_INT;
-				to->attstorage = TYPSTORAGE_PLAIN;
-				to->attcompression = InvalidCompressionMethod;
-			}
+				indexInfo->ii_NumUniqKeyAtts > 0)
+				from = SpanningPartseqAttribute();	/* ProgreSQL */
 			else
 			{
-				if (atnum < 0)
-				{
-					/*
-					 * Other system-attribute index columns: look up the
-					 * canonical system-attribute definition rather than the heap
-					 * tupdesc, since system columns have no heap entry.
-					 */
-					from = SystemAttributeDefinition(atnum);
-				}
-				else
-				{
-					if (atnum > natts)	/* safety check */
-						elog(ERROR, "invalid column number %d", atnum);
-					from = TupleDescAttr(heapTupDesc,
-										 AttrNumberGetAttrOffset(atnum));
-				}
-
-				to->atttypid = from->atttypid;
-				to->attlen = from->attlen;
-				to->attndims = from->attndims;
-				to->atttypmod = from->atttypmod;
-				to->attbyval = from->attbyval;
-				to->attalign = from->attalign;
-				to->attstorage = from->attstorage;
-				to->attcompression = from->attcompression;
+				Assert(atnum > 0);	/* should've been caught above */
+				if (atnum > natts)	/* safety check */
+					elog(ERROR, "invalid column number %d", atnum);
+				from = TupleDescAttr(heapTupDesc,
+									 AttrNumberGetAttrOffset(atnum));
 			}
+
+			to->atttypid = from->atttypid;
+			to->attlen = from->attlen;
+			to->attndims = from->attndims;
+			to->atttypmod = from->atttypmod;
+			to->attbyval = from->attbyval;
+			to->attalign = from->attalign;
+			to->attstorage = from->attstorage;
+			to->attcompression = from->attcompression;
 		}
 		else
 		{
@@ -2421,26 +2386,8 @@ index_drop(Oid indexId, bool concurrent, bool concurrent_lock_mode)
 	 */
 	DeleteRelationTuple(indexId);
 
-	/*
-	 * ProgreSQL: drop this index's partseq map rows so they do not dangle.
-	 * A recycled pg_class OID could otherwise alias a stale indpartidxid ---
-	 * the very failure mode partseq exists to avoid.  No-op for ordinary
-	 * indexes, which have no pg_index_partition rows.
-	 */
-	RemoveSpanningPartitionMapForIndex(indexId);
-
-	/*
-	 * ProgreSQL: drop this index's deferred-drain queue rows too, for the same
-	 * reason --- an orphaned sdq_idxid would dangle against a recycled OID and
-	 * leave an undrainable obligation.  No-op for ordinary indexes.
-	 */
-	RemoveSpanningDrainqForIndex(indexId);
-
-	/*
-	 * ProgreSQL: drop this index's partseq counter row too, so the high-water
-	 * mark does not dangle against a recycled OID.  No-op for ordinary indexes.
-	 */
-	RemoveSpanningSeqForIndex(indexId);
+	/* ProgreSQL: drop the index's partseq map, counter and drain queue */
+	RemoveSpanningIndexCatalogs(indexId);
 
 	/*
 	 * fix INHERITS relation
@@ -3085,36 +3032,14 @@ index_build(Relation heapRelation,
 	 * Determine worker process details for parallel CREATE INDEX.  Currently,
 	 * only btree, GIN, and BRIN have support for parallel builds.
 	 *
-	 * Note that planner considers parallel safety for us.
-	 */
-	/*
-	 * For ProgreSQL spanning indexes the heap is the partitioned root with
-	 * no storage to scan, so parallel-worker estimation is unnecessary and
-	 * also unsafe: plan_create_index_workers builds a planner RelOptInfo
-	 * via build_simple_rel/get_relation_info, which calls
-	 * set_relation_partition_info → PartitionDirectoryLookup.  That keeps
-	 * a refcount on the heap relation in a partition directory whose owner
-	 * (the planner state) is not unwound by index_build's caller, so the
-	 * relation reference leaks at the end of the command and triggers
-	 * "resource was not closed" warnings.
-	 */
-	/*
-	 * ProgreSQL: never build a spanning (GLOBAL) index in parallel.  btbuild's
-	 * skip of the root heap scan lives only on the serial path (nbtsort.c); the
-	 * parallel heap scan has no such guard, so it would index the root's own
-	 * rows with the ordinary build callback -- storing the raw tableoid instead
-	 * of the leaf's partseq -- and BuildSpanningIndexFromPartitions would then
-	 * index those same rows again, correctly, leaving a malformed duplicate per
-	 * root row (measured: 241,083 entries for 120,100 rows).
-	 *
-	 * A declarative root is already excluded by the relkind test, since it has
-	 * no storage to scan.  An inheritance root does have storage, so it reaches
-	 * here and must be excluded on the spanning marker instead -- the same rule
-	 * nbtsort.c states for the scan skip.
+	 * Note that planner considers parallel safety for us.  ProgreSQL: never
+	 * for a spanning index, whose rows are in the leaves and are indexed by
+	 * BuildSpanningIndexFromPartitions; on a partitioned root the worker
+	 * estimate would also pin the root in a partition directory it never
+	 * releases.
 	 */
 	if (parallel && IsNormalProcessingMode() &&
 		indexRelation->rd_indam->amcanbuildparallel &&
-		heapRelation->rd_rel->relkind != RELKIND_PARTITIONED_TABLE &&
 		!RelationIsSpanning(indexRelation))
 		indexInfo->ii_ParallelWorkers =
 			plan_create_index_workers(RelationGetRelid(heapRelation),

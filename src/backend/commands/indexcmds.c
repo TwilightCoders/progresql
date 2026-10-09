@@ -33,7 +33,6 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_database.h"
-#include "catalog/pg_index_partition.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_opclass.h"
@@ -118,8 +117,6 @@ static bool ReindexRelationConcurrently(const ReindexStmt *stmt,
 										const ReindexParams *params);
 static void update_relispartition(Oid relationId, bool newval);
 static inline void set_indexsafe_procflags(void);
-/* Exposed via defrem.h so reindex_index can call it after rebuild. */
-
 /*
  * callback argument type for RangeVarCallbackForReindexIndex()
  */
@@ -576,7 +573,6 @@ DefineIndex(Oid tableId,
 	amoptions_function amoptions;
 	bool		exclusion;
 	bool		partitioned;
-	bool		progresql_bypass;
 	bool		safe_index;
 	Datum		reloptions;
 	int16	   *coloptions;
@@ -743,70 +739,9 @@ DefineIndex(Oid tableId,
 							RelationGetRelationName(rel))));
 	}
 
-	/*
-	 * ProgreSQL spanning index: a cross-partition PRIMARY KEY / UNIQUE built as
-	 * a real btree on the partitioned root (instead of a hollow
-	 * partitioned-index stub), enforcing uniqueness across all partitions.  The
-	 * sole opt-in is the explicit GLOBAL keyword (stmt->isglobal); ordinary
-	 * partitioned tables behave exactly like stock PostgreSQL.  Validate the
-	 * target up front so the user gets a clear error rather than a confusing
-	 * downstream failure.
-	 */
+	/* ProgreSQL: a spanning (GLOBAL) index's own requirements */
 	if (stmt->isglobal)
-	{
-		/*
-		 * ProgreSQL: a spanning (GLOBAL) index may be created on a declaratively
-		 * partitioned root OR on an ordinary table that is (or will become) an
-		 * inheritance root -- table inheritance at the top, partitioned/bucketed
-		 * leaves below.  We deliberately do NOT require children to exist yet:
-		 * the natural DDL order creates the root WITH its spanning PK first, then
-		 * adds children (each backfilled into the index as it INHERITS), so a
-		 * childless ordinary table is allowed here and simply spans itself until
-		 * descendants arrive.  Leaves are enumerated uniformly via
-		 * find_all_inheritors when the index is built and maintained.
-		 */
-		bool		spannable = partitioned ||
-			rel->rd_rel->relkind == RELKIND_RELATION;
-
-		if (!spannable)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
-					 errmsg("GLOBAL index is only supported on ordinary or partitioned tables")));
-		if (rel->rd_rel->relispartition)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
-					 errmsg("GLOBAL index must be created on the partitioned root, not on a partition")));
-		if (exclusion)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("GLOBAL is not supported for exclusion constraints")));
-		if (!stmt->unique && !stmt->primary)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("GLOBAL is only supported for UNIQUE or PRIMARY KEY indexes")));
-
-		/*
-		 * A spanning index cannot be built concurrently.  CONCURRENTLY sets
-		 * INDEX_CREATE_SKIP_BUILD and defers the build to the multi-transaction
-		 * phases, which populate an index from its own relation; a spanning
-		 * index's rows are in the leaves, so those phases find nothing, and the
-		 * population step below (BuildSpanningIndexFromPartitions) would run
-		 * against an index whose relation file has not been initialised --
-		 * reported as a bare "could not read blocks 0..0".  Stock already
-		 * refuses CONCURRENTLY on a partitioned table, which covers a
-		 * declarative root; an inheritance root is an ordinary table and
-		 * reaches here, so refuse it on the spanning marker instead of the
-		 * relkind.  Consistent with REINDEX CONCURRENTLY, which is refused for
-		 * the same reason.
-		 */
-		if (concurrent)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("cannot create a spanning (GLOBAL) index concurrently"),
-					 errhint("Use CREATE INDEX without CONCURRENTLY.")));
-	}
-
-	progresql_bypass = stmt->isglobal;
+		SpanningCheckIndexStmt(rel, stmt, exclusion, concurrent);
 
 	/*
 	 * Don't try to CREATE INDEX on temp tables of other backends.
@@ -1029,7 +964,7 @@ DefineIndex(Oid tableId,
 	 * We could lift this limitation if we had global indexes, but those have
 	 * their own problems, so this is a useful feature combination.
 	 */
-	if (partitioned && (stmt->unique || exclusion) && !progresql_bypass)
+	if (partitioned && (stmt->unique || exclusion) && !stmt->isglobal)
 	{
 		PartitionKey key = RelationGetPartitionKey(rel);
 		const char *constraint_type;
@@ -1237,67 +1172,10 @@ DefineIndex(Oid tableId,
 		}
 	}
 
-	if (progresql_bypass)
-	{
-		int			N = indexInfo->ii_NumIndexKeyAttrs;
-		int			total = indexInfo->ii_NumIndexAttrs;	/* key + INCLUDE */
-		int			j;
-
-		/* Record how many columns are truly unique (excludes the discriminator). */
-		indexInfo->ii_NumUniqKeyAtts = N;
-
-		/*
-		 * Append the partseq discriminator as the (N+1)th key column.  The value
-		 * carrier is the tableoid system attribute slot (attno -6): its trailing
-		 * value is always overwritten with the int32 partseq after FormIndexDatum
-		 * (see execIndexing.c / FormSpanningPartseq), so the heap's actual
-		 * tableoid is never stored.  The column is presented as an honest int4
-		 * (int4_ops, name "partseq") --- ConstructTupleDescriptor stamps its
-		 * pg_attribute as INT4OID --- so introspection, opclass, and the
-		 * comparator all agree (the value really is an int32 partseq).
-		 */
-		Assert(total < INDEX_MAX_KEYS);
-
-		/*
-		 * The discriminator is a KEY column, so it belongs at position N --
-		 * immediately after the user keys and BEFORE any INCLUDE columns, which
-		 * occupy [N, total).  Shift those up by one rather than overwriting
-		 * them: setting ii_NumIndexAttrs = N + 1 discarded every INCLUDE
-		 * column, so `CREATE UNIQUE INDEX ... INCLUDE (x) GLOBAL` was accepted
-		 * and silently built an index with no x in it.
-		 */
-		for (j = total; j > N; j--)
-			indexInfo->ii_IndexAttrNumbers[j] = indexInfo->ii_IndexAttrNumbers[j - 1];
-		indexInfo->ii_IndexAttrNumbers[N] = TableOidAttributeNumber;
-		indexInfo->ii_NumIndexKeyAttrs = N + 1;
-		indexInfo->ii_NumIndexAttrs = total + 1;
-
-		/*
-		 * The per-attribute arrays are sized to the TOTAL attribute count, not
-		 * the key count, so they must grow to total + 1 and shift the same way.
-		 * Growing them to N + 1 truncated away the INCLUDE columns' entries.
-		 */
-		collationIds = repalloc(collationIds, (total + 1) * sizeof(Oid));
-		opclassIds = repalloc(opclassIds, (total + 1) * sizeof(Oid));
-		coloptions = repalloc(coloptions, (total + 1) * sizeof(int16));
-		opclassOptions = repalloc(opclassOptions, (total + 1) * sizeof(Datum));
-
-		for (j = total; j > N; j--)
-		{
-			collationIds[j] = collationIds[j - 1];
-			opclassIds[j] = opclassIds[j - 1];
-			coloptions[j] = coloptions[j - 1];
-			opclassOptions[j] = opclassOptions[j - 1];
-		}
-
-		collationIds[N] = InvalidOid;
-		opclassIds[N] = GetDefaultOpClass(INT4OID, BTREE_AM_OID);
-		coloptions[N] = 0;
-		opclassOptions[N] = (Datum) 0;
-
-		/* the discriminator's name goes at N as well, not after the INCLUDEs */
-		indexColNames = list_insert_nth(indexColNames, N, "partseq");
-	}
+	/* ProgreSQL: a spanning index's trailing partseq key column */
+	if (stmt->isglobal)
+		SpanningAddPartseqColumn(indexInfo, &collationIds, &opclassIds,
+								 &coloptions, &opclassOptions, &indexColNames);
 
 	/* Is index safe for others to ignore?  See set_indexsafe_procflags() */
 	safe_index = indexInfo->ii_Expressions == NIL &&
@@ -1345,13 +1223,13 @@ DefineIndex(Oid tableId,
 	flags = constr_flags = 0;
 	if (stmt->isconstraint)
 		flags |= INDEX_CREATE_ADD_CONSTRAINT;
-	if (skip_build || concurrent || (partitioned && !progresql_bypass))
+	if (skip_build || concurrent || (partitioned && !stmt->isglobal))
 		flags |= INDEX_CREATE_SKIP_BUILD;
 	if (stmt->if_not_exists)
 		flags |= INDEX_CREATE_IF_NOT_EXISTS;
 	if (concurrent)
 		flags |= INDEX_CREATE_CONCURRENT;
-	if (partitioned && !progresql_bypass)
+	if (partitioned && !stmt->isglobal)
 		flags |= INDEX_CREATE_PARTITIONED;
 	if (stmt->primary)
 		flags |= INDEX_CREATE_IS_PRIMARY;
@@ -1360,17 +1238,11 @@ DefineIndex(Oid tableId,
 	 * If the table is partitioned, and recursion was declined but partitions
 	 * exist, mark the index as invalid.
 	 *
-	 * ProgreSQL spanning indexes (progresql_bypass) are exempt: a spanning
-	 * index is a single complete btree on the root, with no per-partition child
-	 * indexes that must be attached before it becomes usable.  It is therefore
-	 * valid as soon as it is built.  This matters for pg_upgrade, whose
-	 * pg_dump emits "ALTER TABLE ONLY <root> ADD CONSTRAINT ... GLOBAL"
-	 * (stmt->relation->inh == false): without this exemption the restored
-	 * spanning index would be left permanently indisvalid = false (nothing ever
-	 * attaches a child to validate it), silently disabling cross-partition
-	 * uniqueness enforcement.
+	 * ProgreSQL: a spanning index is one complete btree on the root, with no
+	 * per-partition children to attach, so it is valid as soon as it is built
+	 * -- including when pg_upgrade restores it with ALTER TABLE ONLY.
 	 */
-	if (partitioned && !progresql_bypass && stmt->relation && !stmt->relation->inh)
+	if (partitioned && !stmt->isglobal && stmt->relation && !stmt->relation->inh)
 	{
 		PartitionDesc pd = RelationGetPartitionDesc(rel, true);
 
@@ -1433,40 +1305,18 @@ DefineIndex(Oid tableId,
 					   stmt->idxcomment);
 
 	/*
-	 * ProgreSQL spanning indexes live only on the partitioned root.  Skip the
-	 * partition-propagation step (which would clone the tableoid-bearing key
-	 * onto each child and fail the system-column check).  Instead, populate
-	 * the newly-created spanning index from any existing tuples in child
-	 * partitions so that uniqueness enforcement works immediately (e.g.
-	 * ALTER TABLE ADD CONSTRAINT on a non-empty table).
-	 *
-	 * Two cases must NOT be populated here.
-	 *
-	 * skip_build: the caller has told us something else owns the contents.
-	 * ALTER TABLE sets it when TryReuseIndex has handed us the OLD index's
-	 * relfilenumber because the type change is binary-coercible -- those
-	 * contents are already correct and complete, so backfilling them again
-	 * duplicates every entry (measured: 120 entries for 60 rows).  It also sets
-	 * it when the table is being rewritten in phase 3; ATExecAddIndex refuses
-	 * that case for a spanning index before reaching here, because nothing
-	 * after the rewrite would repopulate one, so this guard is only depth for
-	 * it.  Either way the right amount of work here is none.
-	 *
-	 * IsBinaryUpgrade: the spanning index's physical file is transferred
-	 * verbatim from the old cluster by pg_upgrade.  Populating it here would
-	 * build over the not-yet-transferred partitions and (worse) re-allocate
-	 * partseq values in partition-descriptor order, which need not match the
-	 * discriminators baked into the transferred entries.  pg_dump
-	 * --binary-upgrade restores the exact pg_index_partition mapping instead.
-	 * This is a separate condition, not a special case of skip_build: that
-	 * restore arrives as an ordinary ALTER TABLE ... ADD CONSTRAINT with
-	 * skip_build false.
+	 * ProgreSQL: a spanning index lives only on the root and takes no
+	 * per-partition copies; populate it from the rows already in the leaves.
+	 * Not when skip_build: ALTER TABLE has handed over the old index's
+	 * contents (TryReuseIndex), or is rewriting the table, which ATExecAddIndex
+	 * refuses for a spanning index.  Not in binary upgrade either: pg_upgrade
+	 * transfers the index file and pg_dump restores its exact partseq map, and
+	 * that restore arrives as an ordinary ADD CONSTRAINT, without skip_build.
 	 */
-	if (progresql_bypass && OidIsValid(indexRelationId) && !IsBinaryUpgrade &&
-		!skip_build)
+	if (stmt->isglobal && !IsBinaryUpgrade && !skip_build)
 		(void) BuildSpanningIndexFromPartitions(rel, indexRelationId, false);
 
-	if (partitioned && !progresql_bypass)
+	if (partitioned && !stmt->isglobal)
 	{
 		PartitionDesc partdesc;
 
@@ -1475,10 +1325,7 @@ DefineIndex(Oid tableId,
 		 * partition to make sure they all contain a corresponding index.
 		 *
 		 * If we're called internally (no stmt->relation), recurse always.
-		 *
-		 * For ProgreSQL spanning indexes (progresql_bypass), this propagation
-		 * is intentionally skipped: the index lives only on the root and
-		 * partitions do not get per-partition copies.
+
 		 */
 		partdesc = RelationGetPartitionDesc(rel, true);
 		if ((!stmt->relation || stmt->relation->inh) && partdesc->nparts > 0)

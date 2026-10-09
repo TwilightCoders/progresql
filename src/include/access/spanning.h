@@ -17,6 +17,7 @@
 #include "access/itup.h"
 #include "access/tidstore.h"
 #include "nodes/execnodes.h"
+#include "nodes/parsenodes.h"
 #include "replication/conflict.h"
 #include "storage/buf.h"
 #include "storage/itemptr.h"
@@ -74,6 +75,7 @@ extern bool SpanningIndexFetchTupleCheck(Relation indexRel, IndexTuple itup,
 
 /* spanning_ddl.c — partition-lifecycle maintenance (ATTACH/DETACH/DROP/TRUNCATE) */
 extern void progresql_clean_spanning_indexes_for_partition(Relation partRel,
+														   Relation parentRel,
 														   bool drop_map);
 extern void progresql_backfill_spanning_indexes_for_attached_partition(Relation attachrel);
 extern void progresql_rebuild_spanning_for_rewritten_partition(Oid relid);
@@ -81,6 +83,16 @@ extern bool BuildSpanningIndexFromPartitions(Relation rel, Oid indexRelationId,
 											 bool isreindex);
 /* true if the given index OID is a spanning (GLOBAL) index -- cheap syscache probe */
 extern bool RelidIsSpanningIndex(Oid indexOid);
+extern void RemoveSpanningIndexCatalogs(Oid indexOid);
+extern void progresql_check_spanning_persistence(Relation rel);
+extern void progresql_remove_referenced_fks_from_child(Relation childRel);
+extern void SpanningCheckIndexStmt(Relation rel, IndexStmt *stmt,
+								   bool exclusion, bool concurrent);
+extern void SpanningAddPartseqColumn(IndexInfo *indexInfo, Oid **collationIds,
+									 Oid **opclassIds, int16 **coloptions,
+									 Datum **opclassOptions,
+									 List **indexColNames);
+extern const struct FormData_pg_attribute *SpanningPartseqAttribute(void);
 /*
  * Remap a spanning index's root-relative user-key attnums -- and, for a partial
  * index, its root-relative predicate -- to a leaf, by column name.
@@ -104,12 +116,14 @@ extern int64 progresql_drain_spanning_index(Oid spanningIndexOid);
 
 /* spanning_relcache.c — leaf->root resolution + HOT-blocking attrs */
 extern List *progresql_spanning_ancestors(Oid relid);
+extern List *progresql_spanning_roots(Oid relid);
 extern void progresql_add_spanning_hotblocking_attrs(Relation relation,
 													 Bitmapset **hotblockingattrs);
 extern bool progresql_leaf_has_spanning_ancestor(Relation relation);
 extern bool RelationHasSpanningAncestor(Relation relation);
 /* true if relation has a spanning (GLOBAL) index of its own (FK referenced-side) */
 extern bool RelationHasSpanningIndex(Relation relation);
+extern Oid	RelationGetSpanningIndex(Relation relation);
 
 /*
  * RelationCanBeSpanningLeaf

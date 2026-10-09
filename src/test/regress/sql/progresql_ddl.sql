@@ -471,3 +471,18 @@ DROP TABLE pu_u, pu_p, pu CASCADE;
 DROP TABLE pn_a, pn CASCADE;
 DROP TABLE pz1 CASCADE;
 DROP TABLE pz_b, pz_a, pz CASCADE;
+
+-- DETACH PARTITION ... CONCURRENTLY: the finalize step walks from the parent
+-- being left, since the partition's pg_inherits row is already marked
+-- detach-pending.  The partition's map row goes, and its keys are free.
+CREATE TABLE dc (id int NOT NULL, k int NOT NULL, PRIMARY KEY (id) GLOBAL)
+    PARTITION BY LIST (k);
+CREATE TABLE dc_a PARTITION OF dc FOR VALUES IN (1);
+CREATE TABLE dc_b PARTITION OF dc FOR VALUES IN (2);
+INSERT INTO dc VALUES (1, 1), (2, 1), (3, 2);
+ALTER TABLE dc DETACH PARTITION dc_a CONCURRENTLY;
+SELECT count(*) AS dc_a_map FROM pg_index_partition
+ WHERE indpartidxid = 'dc_pkey'::regclass AND indpartrelid = 'dc_a'::regclass;
+INSERT INTO dc VALUES (1, 2);                                 -- ok: freed
+INSERT INTO dc VALUES (3, 2);                                 -- ERROR: in dc_b
+DROP TABLE dc, dc_a CASCADE;

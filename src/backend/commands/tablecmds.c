@@ -452,7 +452,6 @@ static Oid	transformFkeyCheckAttrs(Relation pkrel,
 									int numattrs, int16 *attnums,
 									bool with_period, Oid *opclasses,
 									bool *pk_has_without_overlaps);
-static bool index_is_spanning(Oid indexOid);
 static Oid	fkReferencedPartitionIndex(Relation partRel, Oid indexOid);
 static void checkFkeyPermissions(Relation rel, int16 *attnums, int natts);
 static CoercionPathType findFkeyCast(Oid targetTypeId, Oid sourceTypeId,
@@ -600,8 +599,6 @@ static void CloneForeignKeyConstraints(List **wqueue, Relation parentRel,
 									   Relation partitionRel);
 static void CloneFkReferenced(Relation parentRel, Relation partitionRel);
 static void progresql_clone_referenced_fks_to_child(Relation childRel);
-static void progresql_remove_referenced_fks_from_child(Relation childRel);
-static void progresql_check_spanning_persistence(Relation rel);
 static void CloneFkReferencing(List **wqueue, Relation parentRel,
 							   Relation partRel);
 static void createForeignKeyCheckTriggers(Oid myRelOid, Oid refRelOid,
@@ -1286,26 +1283,12 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 			Oid			constraintOid;
 
 			/*
-			 * Skip ProgreSQL spanning indexes: they live as RELKIND_INDEX
-			 * directly on the partitioned root and are NOT propagated to
-			 * partitions.  Cloning would fail the system-column check
-			 * because the spanning key includes tableoid (a system column).
-			 *
-			 * C1: still record this new partition's index-local partseq in
-			 * pg_index_partition (get-or-allocate).  CREATE TABLE ... PARTITION
-			 * OF reaches here (not the ATTACH backfill path), so this is where
-			 * a freshly-created partition joins the spanning index's domain.
+			 * ProgreSQL: a spanning index lives only on the root and is not
+			 * cloned; the new partition just takes a partseq in it.  A new
+			 * partition directly under a spanning root must be a leaf.
 			 */
 			if (RelationIsSpanning(idxRel))
 			{
-				/*
-				 * Spanning indexes require every partition to be a storage-bearing
-				 * leaf: partseq is allocated per direct partition, and a row is
-				 * routed to a leaf whose partseq resolves the spanning entry.  A
-				 * sub-partitioned partition has no partseq of its own for its
-				 * grandchildren, so reject multi-level partitioning at DDL time
-				 * (it would otherwise fail-closed only at INSERT into a grandchild).
-				 */
 				if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -2315,7 +2298,7 @@ ExecuteTruncateGuts(List *explicit_rels,
 		 * relation's old heap, and give it a fresh partseq (drop_map=false:
 		 * it stays in the hierarchy).
 		 */
-		progresql_clean_spanning_indexes_for_partition(rel, false);
+		progresql_clean_spanning_indexes_for_partition(rel, NULL, false);
 	}
 
 	/* Now go through the hash table, and truncate foreign tables */
@@ -9712,14 +9695,9 @@ ATExecAddIndex(AlteredTableInfo *tab, Relation rel,
 	 * beneath the root -- and no step after the rewrite repopulates one, so the
 	 * command would complete leaving an EMPTY spanning index, marked valid,
 	 * with its partseq map gone and cross-partition uniqueness silently
-	 * unenforced.  Reaching the leaves earlier is not available either: the
-	 * per-leaf rebuild that finish_heap_swap runs fires while this index still
-	 * has no storage, and it is what reported "could not read blocks 0..0" --
-	 * or, when the retyped column is a spanning key, read pre-rewrite tuples
-	 * against the new descriptor and aborted the backend.
-	 *
-	 * Refuse it, as the fork already refuses the other operations it cannot
-	 * perform on a spanning index.
+	 * unenforced.  Nor can the leaves be reached earlier: the per-leaf rebuild
+	 * that finish_heap_swap runs fires while this index has no storage yet.
+	 * Refuse it.
 	 *
 	 * A valid oldNumber is the case that IS supported and is deliberately let
 	 * through: TryReuseIndex established that the type change is binary-
@@ -11026,12 +11004,29 @@ addFkRecurseReferenced(Constraint *fkconstraint, Relation rel,
 	 * If the referenced table is partitioned, recurse on ourselves to handle
 	 * each partition.  We need one pg_constraint row created for each
 	 * partition in addition to the pg_constraint row for the parent table.
+	 *
+	 * ProgreSQL: likewise for the children of an inheritance parent whose
+	 * referenced index is spanning, since the referenced row may live in any
+	 * of them.  A FK to an ordinary inheritance parent keeps its stock
+	 * ONLY-the-parent semantics.
 	 */
-	if (pkrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+	if (pkrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ||
+		(pkrel->rd_rel->relhassubclass && RelidIsSpanningIndex(indexOid)))
 	{
-		PartitionDesc pd = RelationGetPartitionDesc(pkrel, true);
+		List	   *children = NIL;
 
-		for (int i = 0; i < pd->nparts; i++)
+		if (pkrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+		{
+			PartitionDesc pd = RelationGetPartitionDesc(pkrel, true);
+
+			for (int i = 0; i < pd->nparts; i++)
+				children = lappend_oid(children, pd->oids[i]);
+		}
+		else
+			children = find_inheritance_children(RelationGetRelid(pkrel),
+												 ShareRowExclusiveLock);
+
+		foreach_oid(childOid, children)
 		{
 			Relation	partRel;
 			AttrMap    *map;
@@ -11040,7 +11035,7 @@ addFkRecurseReferenced(Constraint *fkconstraint, Relation rel,
 			ObjectAddress address;
 
 			/* XXX would it be better to acquire these locks beforehand? */
-			partRel = table_open(pd->oids[i], ShareRowExclusiveLock);
+			partRel = table_open(childOid, ShareRowExclusiveLock);
 
 			/*
 			 * Map the attribute numbers in the referenced side of the FK
@@ -11058,9 +11053,7 @@ addFkRecurseReferenced(Constraint *fkconstraint, Relation rel,
 			else
 				mapped_pkattnum = pkattnum;
 
-			/* Determine the index to use at this level (a spanning GLOBAL index
-			 * has no per-partition child; fkReferencedPartitionIndex reuses the
-			 * root index OID for it). */
+			/* Determine the index to use at this level */
 			partIndexId = fkReferencedPartitionIndex(partRel, indexOid);
 
 			/* Create entry at this level ... */
@@ -11083,67 +11076,6 @@ addFkRecurseReferenced(Constraint *fkconstraint, Relation rel,
 
 			/* Done -- clean up (but keep the lock) */
 			table_close(partRel, NoLock);
-			if (map)
-			{
-				pfree(mapped_pkattnum);
-				free_attrmap(map);
-			}
-		}
-	}
-
-	/*
-	 * ProgreSQL: an inheritance parent carrying a spanning (GLOBAL) index is a
-	 * cross-child FK target -- the referenced row may live in any child, and a
-	 * DELETE/UPDATE on a child fires only that child's triggers.  So, exactly as
-	 * for declarative partitions above, create a referenced-side pg_constraint
-	 * row + action triggers on each direct child and recurse (handling depth and
-	 * column-order divergence by name).  The spanning index spans the whole tree
-	 * and has no per-child child, so the same root index OID is reused at every
-	 * level.  Gated on the referenced index being spanning, so vanilla FKs to an
-	 * ordinary inheritance parent keep their standard ONLY-the-parent semantics.
-	 */
-	else if (pkrel->rd_rel->relhassubclass && index_is_spanning(indexOid))
-	{
-		List	   *children = find_inheritance_children(RelationGetRelid(pkrel),
-														ShareRowExclusiveLock);
-		ListCell   *lc;
-
-		foreach(lc, children)
-		{
-			Relation	childRel = table_open(lfirst_oid(lc), ShareRowExclusiveLock);
-			AttrMap    *map;
-			AttrNumber *mapped_pkattnum;
-			ObjectAddress address;
-
-			map = build_attrmap_by_name_if_req(RelationGetDescr(childRel),
-											   RelationGetDescr(pkrel),
-											   false);
-			if (map)
-			{
-				mapped_pkattnum = palloc(sizeof(AttrNumber) * numfks);
-				for (int j = 0; j < numfks; j++)
-					mapped_pkattnum[j] = map->attnums[pkattnum[j] - 1];
-			}
-			else
-				mapped_pkattnum = pkattnum;
-
-			address = addFkConstraint(addFkReferencedSide,
-									  fkconstraint->conname, fkconstraint, rel,
-									  childRel, indexOid, parentConstr,
-									  numfks, mapped_pkattnum,
-									  fkattnum, pfeqoperators, ppeqoperators,
-									  ffeqoperators, numfkdelsetcols,
-									  fkdelsetcols, true, with_period);
-			addFkRecurseReferenced(fkconstraint, rel, childRel,
-								   indexOid, address.objectId, numfks,
-								   mapped_pkattnum, fkattnum,
-								   pfeqoperators, ppeqoperators, ffeqoperators,
-								   numfkdelsetcols, fkdelsetcols,
-								   old_check_ok,
-								   deleteTriggerOid, updateTriggerOid,
-								   with_period);
-
-			table_close(childRel, NoLock);
 			if (map)
 			{
 				pfree(mapped_pkattnum);
@@ -11538,8 +11470,6 @@ CloneFkReferenced(Relation parentRel, Relation partitionRel)
 		 * Because this new partition appears in the referenced side of the
 		 * constraint, we don't need to set up for Phase 3 check.
 		 */
-		/* A spanning GLOBAL index has no per-partition child; reuse the root
-		 * index OID for it (see fkReferencedPartitionIndex). */
 		partIndexId = fkReferencedPartitionIndex(partitionRel, indexOid);
 
 		/*
@@ -11602,96 +11532,16 @@ CloneFkReferenced(Relation parentRel, Relation partitionRel)
 static void
 progresql_clone_referenced_fks_to_child(Relation childRel)
 {
-	List	   *ancestors = progresql_spanning_ancestors(RelationGetRelid(childRel));
-	ListCell   *lc;
+	List	   *roots = progresql_spanning_roots(RelationGetRelid(childRel));
 
-	foreach(lc, ancestors)
+	foreach_oid(rootOid, roots)
 	{
-		Relation	anc = table_open(lfirst_oid(lc), ShareRowExclusiveLock);
+		Relation	root = table_open(rootOid, ShareRowExclusiveLock);
 
-		/* only an ancestor carrying a spanning index is a cross-child FK target */
-		if (RelationHasSpanningIndex(anc))
-			CloneFkReferenced(anc, childRel);
-
-		table_close(anc, NoLock);
+		CloneFkReferenced(root, childRel);
+		table_close(root, NoLock);
 	}
-	list_free(ancestors);
-}
-
-/*
- * progresql_remove_referenced_fks_from_child
- *
- * The counterpart of progresql_clone_referenced_fks_to_child: undo, on the way
- * out, what joining a spanning tree did on the way in.
- *
- * A child that joins acquires the referenced-side clone of every foreign key
- * targeting a spanning ancestor.  Nothing removed them when it left, so
- * ALTER TABLE ... NO INHERIT left the departing child still referenced by every
- * such clone.  The child then could not be dropped: DROP TABLE reported the
- * clone's PARENT constraint as dependent (a clone is an internal dependency of
- * its parent, so the dependency walker names the owner), and CASCADE therefore
- * dropped that parent along with every one of its clones on other tables --
- * silently removing referential integrity from tables unrelated to the one being
- * dropped.  A child could not leave the way a declarative partition can DETACH.
- *
- * This mirrors what DetachPartitionFinalize does for a partition: un-parent each
- * clone, drop the internal dependency that makes it undroppable on its own, then
- * delete it.
- *
- * NB: it deliberately does NOT use GetParentedForeignKeyRefs().  That helper
- * early-returns NIL for a relation with no indexes of its own -- a sound
- * assumption for declarative partitioning, where the parent's index is cloned to
- * every partition, and false for a spanning tree, where the index lives on the
- * ROOT and a leaf commonly has no local index at all.  Reusing it here would
- * have found nothing and silently left the clones in place.
- */
-static void
-progresql_remove_referenced_fks_from_child(Relation childRel)
-{
-	Relation	pg_constraint;
-	SysScanDesc scan;
-	ScanKeyData key[2];
-	HeapTuple	tuple;
-	List	   *clones = NIL;
-	ListCell   *cell;
-
-	ScanKeyInit(&key[0], Anum_pg_constraint_confrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(RelationGetRelid(childRel)));
-	ScanKeyInit(&key[1], Anum_pg_constraint_contype, BTEqualStrategyNumber,
-				F_CHAREQ, CharGetDatum(CONSTRAINT_FOREIGN));
-
-	pg_constraint = table_open(ConstraintRelationId, AccessShareLock);
-	/* seqscan, as GetParentedForeignKeyRefs also notes: no usable index here */
-	scan = systable_beginscan(pg_constraint, InvalidOid, true, NULL, 2, key);
-	while ((tuple = systable_getnext(scan)) != NULL)
-	{
-		Form_pg_constraint conform = (Form_pg_constraint) GETSTRUCT(tuple);
-
-		/* only clones -- a standalone FK aimed at this child is the user's own */
-		if (!OidIsValid(conform->conparentid))
-			continue;
-
-		clones = lappend_oid(clones, conform->oid);
-	}
-	systable_endscan(scan);
-	table_close(pg_constraint, AccessShareLock);
-
-	foreach(cell, clones)
-	{
-		Oid				constrOid = lfirst_oid(cell);
-		ObjectAddress	constraint;
-
-		ConstraintSetParentConstraint(constrOid, InvalidOid, InvalidOid);
-		deleteDependencyRecordsForClass(ConstraintRelationId, constrOid,
-										ConstraintRelationId,
-										DEPENDENCY_INTERNAL);
-		CommandCounterIncrement();
-
-		ObjectAddressSet(constraint, ConstraintRelationId, constrOid);
-		performDeletion(&constraint, DROP_RESTRICT, 0);
-	}
-
-	list_free(clones);
+	list_free(roots);
 }
 
 /*
@@ -13735,6 +13585,32 @@ transformFkeyGetPrimaryKey(Relation pkrel, Oid *indexOid,
 }
 
 /*
+ * fkReferencedPartitionIndex
+ *		The index OID to record at one partition level of a referenced-side FK.
+ *
+ * For an ordinary partitioned unique index, descend to this partition's child
+ * index.  For a ProgreSQL spanning (GLOBAL) index there is no per-partition
+ * child -- it is a single btree on the root -- so reuse the root index OID at
+ * every level.  The referenced-side action triggers do not probe the PK index
+ * (their action query targets the referencing table); the index is carried
+ * only as constraint/trigger metadata.
+ */
+static Oid
+fkReferencedPartitionIndex(Relation partRel, Oid indexOid)
+{
+	Oid			partIndexId;
+
+	if (RelidIsSpanningIndex(indexOid))
+		return indexOid;
+
+	partIndexId = index_get_partition(partRel, indexOid);
+	if (!OidIsValid(partIndexId))
+		elog(ERROR, "index for %u not found in partition %s",
+			 indexOid, RelationGetRelationName(partRel));
+	return partIndexId;
+}
+
+/*
  * transformFkeyCheckAttrs -
  *
  *	Validate that the 'attnums' columns in the 'pkrel' relation are valid to
@@ -13747,52 +13623,6 @@ transformFkeyGetPrimaryKey(Relation pkrel, Oid *indexOid,
  *
  *	Raises an ERROR on validation failure.
  */
-/*
- * index_is_spanning
- *		True if the given index OID is a ProgreSQL spanning (GLOBAL) index.
- *		Cheap syscache lookup; used on the FK referenced side, where a spanning
- *		index lives only on the partitioned root and has no per-partition child.
- */
-static bool
-index_is_spanning(Oid indexOid)
-{
-	HeapTuple	tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(indexOid));
-	bool		result;
-
-	if (!HeapTupleIsValid(tup))
-		elog(ERROR, "cache lookup failed for index %u", indexOid);
-	result = IndexFormIsSpanning((Form_pg_index) GETSTRUCT(tup));
-	ReleaseSysCache(tup);
-	return result;
-}
-
-/*
- * fkReferencedPartitionIndex
- *		The index OID to record at one partition level of a referenced-side FK.
- *
- * For an ordinary partitioned unique index, descend to this partition's child
- * index.  For a ProgreSQL spanning (GLOBAL) index there is no per-partition
- * child -- it is a single btree on the partitioned root -- so reuse the root
- * index OID at every level.  The referenced-side action triggers do not probe
- * the PK index (their action query targets the referencing table); the index is
- * carried only as constraint/trigger metadata, so the root OID is correct at all
- * levels.
- */
-static Oid
-fkReferencedPartitionIndex(Relation partRel, Oid indexOid)
-{
-	Oid			partIndexId;
-
-	if (index_is_spanning(indexOid))
-		return indexOid;
-
-	partIndexId = index_get_partition(partRel, indexOid);
-	if (!OidIsValid(partIndexId))
-		elog(ERROR, "index for %u not found in partition %s",
-			 indexOid, RelationGetRelationName(partRel));
-	return partIndexId;
-}
-
 static Oid
 transformFkeyCheckAttrs(Relation pkrel,
 						int numattrs, int16 *attnums,
@@ -18294,24 +18124,14 @@ RemoveInheritance(Relation child_rel, Relation parent_rel, bool expect_detached)
 	is_partitioning = (parent_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE);
 
 	/*
-	 * ProgreSQL: NO INHERIT removes an inheritance child from any spanning
-	 * (GLOBAL) tree above it.  Retire its spanning entries now, while
-	 * pg_inherits still links it to the ancestor so the spanning-ancestor walk
-	 * can find the index.  Declarative DETACH (is_partitioning) has its own
-	 * retirement path, so skip it here to avoid double retirement.
+	 * ProgreSQL: a relation leaving a spanning tree (DETACH, NO INHERIT)
+	 * retires its entries in the spanning indexes above parent_rel.  An
+	 * inheritance child also drops the referenced-side FK clones it took on
+	 * joining; for a partition, stock detach handles its FKs.
 	 */
+	progresql_clean_spanning_indexes_for_partition(child_rel, parent_rel, true);
 	if (!is_partitioning)
-	{
-		progresql_clean_spanning_indexes_for_partition(child_rel, true);
-
-		/*
-		 * And drop the referenced-side FK clones the child acquired when it
-		 * joined -- otherwise it leaves the tree still referenced by them and
-		 * cannot afterwards be dropped without CASCADE taking their parent
-		 * constraints, and every sibling clone, with it.
-		 */
 		progresql_remove_referenced_fks_from_child(child_rel);
-	}
 
 	found = DeleteInheritsTuple(RelationGetRelid(child_rel),
 								RelationGetRelid(parent_rel),
@@ -19160,99 +18980,6 @@ ATExecSetCompression(Relation rel,
 	return address;
 }
 
-
-/*
- * progresql_check_spanning_persistence
- *
- * A spanning (GLOBAL) index describes rows in every relation of its hierarchy,
- * not only the relation it lives on, so the index and everything it covers must
- * share one persistence.  Stock keeps the analogous invariant for foreign keys
- * (a permanent table may not reference an unlogged one) and gets the index case
- * for free, because an ordinary index only ever describes its own table and
- * changes persistence with it.
- *
- * SET LOGGED / UNLOGGED does not recurse through an inheritance hierarchy, so
- * changing one member leaves the index and the rows it covers disagreeing, and
- * the result is unsound in whichever direction the mismatch runs:
- *
- *   unlogged index over logged leaves -- crash recovery truncates the index
- *   while every leaf keeps its rows.  The index comes back EMPTY with its
- *   partseq map and spanning marker intact, so nothing looks wrong, and
- *   cross-partition uniqueness is silently unenforced.  (Measured: 60 rows,
- *   0 entries, a duplicate across two children accepted.)
- *
- *   logged index over unlogged leaves -- recovery truncates the leaf and the
- *   index keeps entries for rows that no longer exist, so a key that is gone
- *   still collides.
- *
- * A declarative root cannot reach either state: stock already refuses to make a
- * partitioned table unlogged.  This is the inheritance counterpart.
- *
- * Refuse the change.  A hierarchy really does need one persistence throughout,
- * which means dropping the spanning index, changing every member, and
- * recreating it.
- */
-static void
-progresql_check_spanning_persistence(Relation rel)
-{
-	Oid			relid = RelationGetRelid(rel);
-	List	   *ancestors;
-
-	/*
-	 * A leaf beneath a spanning root: only this relation would move, so its
-	 * rows would end up described by an index of a different persistence.
-	 *
-	 * progresql_spanning_ancestors returns every inheritance ancestor, not
-	 * only the ones carrying a spanning index, so filter -- as its other
-	 * callers do.  Without the filter this refuses SET UNLOGGED on any
-	 * inheritance child, spanning index or not, which is stock behaviour that
-	 * must keep working.
-	 */
-	ancestors = progresql_spanning_ancestors(relid);
-	foreach_oid(ancestorOid, ancestors)
-	{
-		Relation	ancestorRel = try_table_open(ancestorOid, AccessShareLock);
-		bool		spanning;
-
-		if (ancestorRel == NULL)
-			continue;			/* dropped concurrently; not our problem */
-
-		spanning = RelationHasSpanningIndex(ancestorRel);
-		table_close(ancestorRel, AccessShareLock);
-
-		if (spanning)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("cannot change logged status of table \"%s\" because a spanning (GLOBAL) index on \"%s\" covers it",
-							RelationGetRelationName(rel), get_rel_name(ancestorOid)),
-					 errdetail("A spanning index and every table it covers must have the same persistence."),
-					 errhint("Drop the spanning index, change every table in the hierarchy, then recreate the index."),
-					 errtable(rel)));
-	}
-	list_free(ancestors);
-
-	/*
-	 * The root carrying the index: the index moves with it, so every other
-	 * relation in the hierarchy would be left behind.  A hierarchy of one is
-	 * fine -- index and table move together and nothing else is covered.
-	 */
-	if (RelationHasSpanningIndex(rel))
-	{
-		List	   *members = find_all_inheritors(relid, AccessShareLock, NULL);
-		bool		coversOthers = list_length(members) > 1;
-
-		list_free(members);
-
-		if (coversOthers)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("cannot change logged status of table \"%s\" because its spanning (GLOBAL) index covers other tables",
-							RelationGetRelationName(rel)),
-					 errdetail("A spanning index and every table it covers must have the same persistence."),
-					 errhint("Drop the spanning index, change every table in the hierarchy, then recreate the index."),
-					 errtable(rel)));
-	}
-}
 
 /*
  * Preparation phase for SET LOGGED/UNLOGGED
@@ -20754,31 +20481,19 @@ ATExecAttachPartition(List **wqueue, Relation rel, PartitionCmd *cmd,
 				 errmsg("cannot attach a typed table as partition")));
 
 	/*
-	 * ProgreSQL: a spanning (GLOBAL) index requires every partition to be a
-	 * storage-bearing leaf -- partseq is allocated per direct partition and a
-	 * row is routed to a leaf whose partseq resolves its spanning entry.
-	 * Attaching a partitioned table would introduce grandchildren with no
-	 * partseq of their own: their pre-existing rows would never enter the
-	 * spanning index (silently escaping cross-partition uniqueness) and later
-	 * inserts would fail-closed with "no partseq".  Reject it here, mirroring
-	 * the CREATE TABLE ... PARTITION OF sub-partition guard.
+	 * ProgreSQL: a partition attached directly under a spanning root must be
+	 * a leaf, as for CREATE TABLE ... PARTITION OF.
 	 */
 	if (attachrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 	{
-		ListCell   *cell;
+		Oid			spanningIndex = RelationGetSpanningIndex(rel);
 
-		foreach(cell, RelationGetIndexList(rel))
-		{
-			Relation	idxRel = index_open(lfirst_oid(cell), AccessShareLock);
-
-			if (RelationIsSpanning(idxRel))
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot attach a partitioned table as a partition of a table with a spanning (GLOBAL) index"),
-						 errdetail("Spanning index \"%s\" requires every partition to be a leaf.",
-								   RelationGetRelationName(idxRel))));
-			index_close(idxRel, AccessShareLock);
-		}
+		if (OidIsValid(spanningIndex))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot attach a partitioned table as a partition of a table with a spanning (GLOBAL) index"),
+					 errdetail("Spanning index \"%s\" requires every partition to be a leaf.",
+							   get_rel_name(spanningIndex))));
 	}
 
 	/*
@@ -20933,11 +20648,10 @@ ATExecAttachPartition(List **wqueue, Relation rel, PartitionCmd *cmd,
 	AttachPartitionEnsureIndexes(wqueue, rel, attachrel);
 
 	/*
-	 * ProgreSQL: AttachPartitionEnsureIndexes does not propagate spanning
-	 * indexes to the attaching partition (they live only on the root).
-	 * Existing rows in attachrel must be backfilled into the root's spanning
-	 * indexes so cross-partition uniqueness covers them.  BUG-C-safe: runs
-	 * after pg_inherits has the new row, so get_partition_ancestors works.
+	 * ProgreSQL: spanning indexes live only on the root, so instead of an
+	 * index for the partition, attachrel's existing rows join the spanning
+	 * indexes above it.  This runs after its pg_inherits row exists, which
+	 * the ancestor walk needs.
 	 */
 	progresql_backfill_spanning_indexes_for_attached_partition(attachrel);
 
@@ -21448,14 +21162,7 @@ ATExecDetachPartition(List **wqueue, AlteredTableInfo *tab, Relation rel,
 	 * non-concurrent mode) or just set the inhdetachpending flag.
 	 */
 	if (!concurrent)
-	{
-		/*
-		 * ProgreSQL: clean spanning index entries before pg_inherits is
-		 * updated.  get_partition_ancestors needs the row to find the root.
-		 */
-		progresql_clean_spanning_indexes_for_partition(partRel, true);
 		RemoveInheritance(partRel, rel, false);
-	}
 	else
 		MarkInheritDetached(partRel, rel);
 
@@ -21604,15 +21311,6 @@ DetachPartitionFinalize(Relation rel, Relation partRel, bool concurrent,
 
 	if (concurrent)
 	{
-		/*
-		 * ProgreSQL: in concurrent detach the pg_inherits row is still
-		 * present here.  Clean spanning index entries before RemoveInheritance
-		 * removes the row, otherwise get_partition_ancestors cannot resolve
-		 * the parent root.  In non-concurrent detach, ATExecDetachPartition
-		 * cleans before calling RemoveInheritance().
-		 */
-		progresql_clean_spanning_indexes_for_partition(partRel, true);
-
 		/*
 		 * We can remove the pg_inherits row now. (In the non-concurrent case,
 		 * this was already done).

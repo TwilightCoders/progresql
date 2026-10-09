@@ -20,6 +20,13 @@ Newest first.
 - **`CREATE TABLE ... PARTITION OF` cloned each foreign key that references the
   spanning key twice**, giving the new partition two copies of the constraint and
   its action triggers.
+- **`DETACH PARTITION ... CONCURRENTLY` left the partition's index entries
+  behind.** Its final step could not find the spanning indexes once the link was
+  marked detach-pending, so the entries were never retired and its queued
+  vacuum work never cleared.  Uniqueness was unaffected; the index carried dead
+  weight until rebuilt.
+- **This fork's `pg_dump` failed against a stock PostgreSQL 18 server**, which
+  lacks `pg_index.indnuniqatts`.  It now checks for the column.
 
 ## 2026-10-08 (v18.3-0.2.10)
 

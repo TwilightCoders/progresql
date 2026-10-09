@@ -317,6 +317,7 @@ static void dumpSequenceData(Archive *fout, const TableDataInfo *tdinfo);
 static void dumpIndex(Archive *fout, const IndxInfo *indxinfo);
 static void dumpSpanningIndexPartitionMap(Archive *fout, PQExpBuffer q,
 										  const IndxInfo *indxinfo);
+static bool remoteHasIndnuniqatts(Archive *fout);
 static void dumpIndexAttach(Archive *fout, const IndexAttachInfo *attachinfo);
 static void dumpStatisticsExt(Archive *fout, const StatsExtInfo *statsextinfo);
 static void dumpConstraint(Archive *fout, const ConstraintInfo *coninfo);
@@ -7815,11 +7816,10 @@ getIndexes(Archive *fout, TableInfo tblinfo[], int numTables)
 
 	/*
 	 * ProgreSQL: indnuniqatts marks a spanning index and gives its user-key
-	 * column count.  It is a fork extension to pg_index; this fork's pg_dump
-	 * targets this fork's servers (also version 180000), so select it there and
-	 * default to 0 for older servers.
+	 * column count.  It is a fork extension to pg_index, so a stock server of
+	 * the same version lacks it.
 	 */
-	if (fout->remoteVersion >= 180000)
+	if (fout->remoteVersion >= 180000 && remoteHasIndnuniqatts(fout))
 		appendPQExpBufferStr(query,
 							 "i.indnuniqatts AS indnuniqatts, ");
 	else
@@ -18106,6 +18106,29 @@ getAttrName(int attrnum, const TableInfo *tblInfo)
 }
 
 /*
+ * remoteHasIndnuniqatts
+ *	  ProgreSQL: does the server's pg_index have the fork's indnuniqatts?
+ */
+static bool
+remoteHasIndnuniqatts(Archive *fout)
+{
+	static int	has = -1;
+
+	if (has < 0)
+	{
+		PGresult   *res;
+
+		res = ExecuteSqlQueryForSingleRow(fout,
+										  "SELECT count(*) FROM pg_catalog.pg_attribute "
+										  "WHERE attrelid = 'pg_catalog.pg_index'::pg_catalog.regclass "
+										  "AND attname = 'indnuniqatts'");
+		has = atoi(PQgetvalue(res, 0, 0)) > 0;
+		PQclear(res);
+	}
+	return has > 0;
+}
+
+/*
  * dumpSpanningIndexPartitionMap
  *	  ProgreSQL: in binary-upgrade mode, emit SQL to restore the exact
  *	  pg_index_partition mapping (partseq <-> partition) of a spanning
@@ -18116,7 +18139,7 @@ getAttrName(int attrnum, const TableInfo *tblInfo)
  * partseq discriminators baked into its index entries must continue to resolve
  * to the same partitions on the new cluster.  The normal restore-time build
  * that would otherwise repopulate pg_index_partition is intentionally skipped
- * under binary upgrade (see BuildSpanningIndexFromPartitions in indexcmds.c),
+ * under binary upgrade (see DefineIndex),
  * and even if it ran it would re-allocate partseq values in partition-
  * descriptor order, which need not match the transferred entries (e.g. after
  * DETACH/ATTACH churn).  We therefore reproduce the rows here, preserving the
@@ -18164,11 +18187,8 @@ dumpSpanningIndexPartitionMap(Archive *fout, PQExpBuffer q,
 
 	/*
 	 * Preserve the partseq counter (high-water mark) so ATTACHes on the new
-	 * cluster do not reuse a number that is baked into the transferred index
-	 * file.  Re-deriving it from the surviving map as MAX(indpartseq)+1 would be
-	 * wrong: the highest-numbered partition may have been detached, leaving the
-	 * true counter strictly above the surviving maximum --- which is the exact
-	 * reuse the counter exists to prevent.
+	 * cluster do not reuse a number baked into the transferred index file; it
+	 * may be above the surviving map's maximum if partitions were detached.
 	 */
 	resetPQExpBuffer(query);
 	appendPQExpBuffer(query,
