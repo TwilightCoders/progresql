@@ -93,6 +93,9 @@ extern void spanning_remap_keyatts_to_leaf(IndexInfo *idxInfo,
 
 /* spanning_vacuum.c — leaf VACUUM and the coalesced drain */
 extern PGDLLIMPORT bool spanning_defer_vacuum;
+extern bool progresql_vacuum_omit_spanning_indexes(Relation rel,
+												   Relation *indrels,
+												   int *nindexes);
 extern void progresql_vacuum_spanning_indexes(Relation rel, TidStore *dead_items,
 											  BufferAccessStrategy bstrategy);
 extern void progresql_enqueue_spanning_drain(Relation rel, int64 ndead);

@@ -93,8 +93,42 @@ spanning_tid_reaped(ItemPointer tid, void *state)
 }
 
 /*
+ * progresql_vacuum_omit_spanning_indexes
+ *		Remove spanning indexes from the index array vac_open_indexes built for
+ *		rel, and report whether rel is covered by any spanning index, its own or
+ *		an ancestor's.
+ *
+ * Stock index vacuuming deletes by heap TID alone, which on a spanning index
+ * would also delete other leaves' entries that happen to share a dead TID.
+ * A relation's own spanning index (an inheritance root that holds rows) is
+ * instead vacuumed with its ancestors', below.  The omitted indexes stay
+ * locked until the end of the transaction.
+ */
+bool
+progresql_vacuum_omit_spanning_indexes(Relation rel, Relation *indrels,
+									   int *nindexes)
+{
+	bool		own = false;
+	int			n = 0;
+
+	for (int i = 0; i < *nindexes; i++)
+	{
+		if (RelationIsSpanning(indrels[i]))
+		{
+			index_close(indrels[i], NoLock);
+			own = true;
+		}
+		else
+			indrels[n++] = indrels[i];
+	}
+	*nindexes = n;
+
+	return own || progresql_leaf_has_spanning_ancestor(rel);
+}
+
+/*
  * spanning_vacuum_leaf
- *		For every spanning index on an ancestor of rel that maps rel, either
+ *		For every spanning index on rel or an ancestor that maps rel, either
  *		retire rel's dead entries now (defer = false) or queue them for the
  *		coalesced drain (defer = true).
  *
@@ -114,7 +148,7 @@ spanning_vacuum_leaf(Relation rel, TidStore *dead_items, int64 ndead,
 {
 	Oid			partOid = RelationGetRelid(rel);
 	LOCKMODE	lockmode = defer ? AccessShareLock : ShareUpdateExclusiveLock;
-	List	   *ancestors = progresql_spanning_ancestors(partOid);
+	List	   *ancestors = lcons_oid(partOid, progresql_spanning_ancestors(partOid));
 
 	foreach_oid(parentOid, ancestors)
 	{

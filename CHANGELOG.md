@@ -4,6 +4,23 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
+## Unreleased
+
+### Fixed
+- **`VACUUM` of an inheritance root that holds rows of its own could delete
+  other tables' index entries.** The root's own spanning index was vacuumed the
+  stock way, by heap TID alone, and a child's live row that happened to share a
+  heap TID with one of the root's dead rows lost its entry; a duplicate of that
+  key was then accepted.  Spanning indexes are now always vacuumed by partseq.
+- **`TRUNCATE` of an inheritance child broke the hierarchy's index.** The child
+  kept its partseq, so its old entries still resolved to the emptied heap: the
+  next insert anywhere in the tree failed with `could not read blocks 0..0`, and
+  refilling the child reported false duplicates.  It now takes a fresh partseq,
+  as a declarative partition already did.
+- **`CREATE TABLE ... PARTITION OF` cloned each foreign key that references the
+  spanning key twice**, giving the new partition two copies of the constraint and
+  its action triggers.
+
 ## 2026-10-08 (v18.3-0.2.10)
 
 ### Fixed

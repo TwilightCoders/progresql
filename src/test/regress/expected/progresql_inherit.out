@@ -296,6 +296,71 @@ drop cascades to constraint fk_restrict_eid_fkey on table fk_restrict
 drop cascades to constraint fk_cascade_eid_fkey on table fk_cascade
 DROP TABLE fk_restrict;
 DROP TABLE fk_cascade;
+-- Section 14: TRUNCATE of an inheritance child.  Its heap restarts at TID
+-- (0,1), so it takes a fresh partseq and its old entries stop resolving: they
+-- must neither be probed (past the new end of file) nor conflict with a refill.
+CREATE TABLE trr (id int);
+CREATE TABLE tra () INHERITS (trr);
+CREATE TABLE trb () INHERITS (trr);
+CREATE UNIQUE INDEX trr_g ON trr (id) GLOBAL;
+INSERT INTO tra SELECT g FROM generate_series(1, 50) g;
+CREATE TEMP TABLE tr_before AS
+  SELECT indpartseq FROM pg_index_partition
+   WHERE indpartidxid = 'trr_g'::regclass AND indpartrelid = 'tra'::regclass;
+TRUNCATE tra;
+SELECT p.indpartseq <> b.indpartseq AS fresh_partseq
+  FROM pg_index_partition p, tr_before b
+ WHERE p.indpartidxid = 'trr_g'::regclass AND p.indpartrelid = 'tra'::regclass;
+ fresh_partseq 
+---------------
+ t
+(1 row)
+
+INSERT INTO trb VALUES (7);                                   -- ok: 7 is gone
+INSERT INTO tra SELECT g FROM generate_series(8, 50) g;      -- ok: refill
+INSERT INTO trb VALUES (20);                                  -- ERROR: in tra
+ERROR:  duplicate key value violates unique constraint "trr_g"
+DETAIL:  Key (id)=(20) already exists.
+INSERT INTO tra VALUES (7);                                   -- ERROR: in trb
+ERROR:  duplicate key value violates unique constraint "trr_g"
+DETAIL:  Key (id)=(7) already exists.
+SELECT count(*) FROM trr;                                     -- 44
+ count 
+-------
+    44
+(1 row)
+
+DROP TABLE trr CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table tra
+drop cascades to table trb
+DROP TABLE tr_before;
+-- Section 15: VACUUM of an inheritance root that holds rows of its own.  The
+-- root's and the child's rows occupy the same heap TIDs, so the root's dead
+-- entries must be retired by partseq, not by TID alone: the child's live
+-- entries survive, and the root's keys become free again.
+CREATE TABLE vr (id int);
+CREATE TABLE vc () INHERITS (vr);
+CREATE UNIQUE INDEX vr_g ON vr (id) GLOBAL;
+INSERT INTO vr SELECT g FROM generate_series(1, 100) g;
+INSERT INTO vc SELECT g FROM generate_series(101, 200) g;
+DELETE FROM ONLY vr;
+VACUUM vr;
+INSERT INTO vr VALUES (150);                                  -- ERROR: in vc
+ERROR:  duplicate key value violates unique constraint "vr_g"
+DETAIL:  Key (id)=(150) already exists.
+INSERT INTO vr SELECT g FROM generate_series(1, 100) g;      -- ok: freed
+INSERT INTO vc VALUES (50);                                   -- ERROR: in vr
+ERROR:  duplicate key value violates unique constraint "vr_g"
+DETAIL:  Key (id)=(50) already exists.
+SELECT count(*) FROM vr;                                      -- 200
+ count 
+-------
+   200
+(1 row)
+
+DROP TABLE vr CASCADE;
+NOTICE:  drop cascades to table vc
 DROP TABLE ent CASCADE;
 NOTICE:  drop cascades to 5 other objects
 DETAIL:  drop cascades to table msg

@@ -1891,16 +1891,10 @@ heap_drop_with_catalog(Oid relid)
 		update_default_partition_oid(parentOid, InvalidOid);
 
 	/*
-	 * ProgreSQL: remove any spanning index entries that reference this leaf
-	 * before its storage is freed.  Must happen while pg_inherits still links it
-	 * to the ancestor so the spanning-ancestor walk can find the root index.
-	 * Applies to any leaf in a spanning tree -- a declarative partition or an
-	 * inheritance child -- so the stale partseq map row never outlives the leaf
-	 * (which would be an OID-reuse hazard).  A no-op for ordinary standalone
-	 * tables.
+	 * ProgreSQL: retire spanning index entries that point into this relation,
+	 * and its partseq map rows, while pg_inherits still links it to the root.
 	 */
-	if (rel->rd_rel->relispartition || has_superclass(relid))
-		progresql_clean_spanning_indexes_for_partition(rel, true);
+	progresql_clean_spanning_indexes_for_partition(rel, true);
 
 	/*
 	 * Schedule unlinking of the relation's physical files at commit.

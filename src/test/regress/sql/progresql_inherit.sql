@@ -193,5 +193,45 @@ DROP TABLE fke CASCADE;
 DROP TABLE fk_restrict;
 DROP TABLE fk_cascade;
 
+-- Section 14: TRUNCATE of an inheritance child.  Its heap restarts at TID
+-- (0,1), so it takes a fresh partseq and its old entries stop resolving: they
+-- must neither be probed (past the new end of file) nor conflict with a refill.
+CREATE TABLE trr (id int);
+CREATE TABLE tra () INHERITS (trr);
+CREATE TABLE trb () INHERITS (trr);
+CREATE UNIQUE INDEX trr_g ON trr (id) GLOBAL;
+INSERT INTO tra SELECT g FROM generate_series(1, 50) g;
+CREATE TEMP TABLE tr_before AS
+  SELECT indpartseq FROM pg_index_partition
+   WHERE indpartidxid = 'trr_g'::regclass AND indpartrelid = 'tra'::regclass;
+TRUNCATE tra;
+SELECT p.indpartseq <> b.indpartseq AS fresh_partseq
+  FROM pg_index_partition p, tr_before b
+ WHERE p.indpartidxid = 'trr_g'::regclass AND p.indpartrelid = 'tra'::regclass;
+INSERT INTO trb VALUES (7);                                   -- ok: 7 is gone
+INSERT INTO tra SELECT g FROM generate_series(8, 50) g;      -- ok: refill
+INSERT INTO trb VALUES (20);                                  -- ERROR: in tra
+INSERT INTO tra VALUES (7);                                   -- ERROR: in trb
+SELECT count(*) FROM trr;                                     -- 44
+DROP TABLE trr CASCADE;
+DROP TABLE tr_before;
+
+-- Section 15: VACUUM of an inheritance root that holds rows of its own.  The
+-- root's and the child's rows occupy the same heap TIDs, so the root's dead
+-- entries must be retired by partseq, not by TID alone: the child's live
+-- entries survive, and the root's keys become free again.
+CREATE TABLE vr (id int);
+CREATE TABLE vc () INHERITS (vr);
+CREATE UNIQUE INDEX vr_g ON vr (id) GLOBAL;
+INSERT INTO vr SELECT g FROM generate_series(1, 100) g;
+INSERT INTO vc SELECT g FROM generate_series(101, 200) g;
+DELETE FROM ONLY vr;
+VACUUM vr;
+INSERT INTO vr VALUES (150);                                  -- ERROR: in vc
+INSERT INTO vr SELECT g FROM generate_series(1, 100) g;      -- ok: freed
+INSERT INTO vc VALUES (50);                                   -- ERROR: in vr
+SELECT count(*) FROM vr;                                      -- 200
+DROP TABLE vr CASCADE;
+
 DROP TABLE ent CASCADE;
 DROP TABLE mld;

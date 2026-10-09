@@ -265,9 +265,10 @@ typedef struct LVRelState
 	int			nindexes;
 
 	/*
-	 * ProgreSQL: rel is covered by a spanning index on an ancestor.  Such a
-	 * leaf runs the two-pass strategy even with no local indexes, so its dead
-	 * TIDs are collected and their spanning entries retired before the reap.
+	 * ProgreSQL: rel is covered by a spanning index (its own or an
+	 * ancestor's).  It runs the two-pass strategy even with no other index, so
+	 * its dead TIDs are collected and their spanning entries retired before
+	 * the reap.
 	 */
 	bool		has_spanning_index;
 
@@ -690,7 +691,10 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	vac_open_indexes(vacrel->rel, RowExclusiveLock, &vacrel->nindexes,
 					 &vacrel->indrels);
 	vacrel->bstrategy = bstrategy;
-	vacrel->has_spanning_index = progresql_leaf_has_spanning_ancestor(rel);
+	/* ProgreSQL: spanning indexes are vacuumed by spanning_vacuum.c */
+	vacrel->has_spanning_index =
+		progresql_vacuum_omit_spanning_indexes(rel, vacrel->indrels,
+											   &vacrel->nindexes);
 	if (instrument && vacrel->nindexes > 0)
 	{
 		/* Copy index names used by instrumentation (not error reporting) */
@@ -2486,7 +2490,7 @@ lazy_vacuum(LVRelState *vacrel)
 	}
 
 	/*
-	 * ProgreSQL: a leaf whose only index is an ancestor's spanning index.  The
+	 * ProgreSQL: a relation whose only index is a spanning index.  The
 	 * bypass heuristic below reasons about local indexes, so skip it: retire
 	 * the spanning entries, then reap the heap.
 	 */
@@ -2574,7 +2578,7 @@ lazy_vacuum(LVRelState *vacrel)
 
 		/*
 		 * ProgreSQL: the bypass reasons about this relation's own indexes.
-		 * Its dead entries in an ancestor's spanning index would raise false
+		 * Its dead entries in a spanning index would raise false
 		 * uniqueness conflicts, so retire those regardless.  The heap is not
 		 * reaped, exactly as for a bypassed local index.
 		 */

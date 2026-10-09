@@ -1213,25 +1213,6 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	StoreCatalogInheritance(relationId, inheritOids, stmt->partbound != NULL);
 
 	/*
-	 * ProgreSQL: a plain INHERITS child (not a declarative partition) of a
-	 * spanning (GLOBAL) tree needs a partseq allocated so later INSERTs resolve.
-	 * The rel is newly created and empty, so this just registers the leaf (the
-	 * backfill scan is a no-op).  Declarative partitions (stmt->partbound) get
-	 * their partseq from the partition index-clone path instead.
-	 */
-	if (inheritOids != NIL && stmt->partbound == NULL)
-	{
-		Relation	newrel;
-
-		CommandCounterIncrement();
-		newrel = table_open(relationId, AccessShareLock);
-		progresql_backfill_spanning_indexes_for_attached_partition(newrel);
-		/* and clone any cross-child FK action triggers onto the new child */
-		progresql_clone_referenced_fks_to_child(newrel);
-		table_close(newrel, AccessShareLock);
-	}
-
-	/*
 	 * Process the partitioning specification (if any) and store the partition
 	 * key information into the catalog.
 	 */
@@ -1389,27 +1370,19 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	}
 
 	/*
-	 * ProgreSQL: a declarative partition that is a storage-bearing leaf must
-	 * register its partseq against EVERY spanning (GLOBAL) index on its
-	 * ancestors -- not just the direct parent.  The index-clone loop above only
-	 * inspects the direct parent's index list, so a leaf added under an already
-	 * multi-level tree (a grandchild of the spanning root, whose direct parent
-	 * is an intermediate sub-partitioned node that carries no spanning index of
-	 * its own) would otherwise get no partseq and fail closed ("spanning index
-	 * has no partseq for partition") at the first INSERT.  The ancestor-walking
-	 * backfill registers it -- a no-op scan on the freshly-created empty rel --
-	 * and is idempotent (get-or-allocate) for the direct-child case the loop
-	 * already handled.
+	 * ProgreSQL: a new member of a spanning tree registers its partseq with
+	 * every spanning index above it, not only the direct parent's that the
+	 * partition index-clone loop sees (a no-op scan: the table is empty).  An
+	 * INHERITS child also takes the referenced-side FK triggers that
+	 * CloneForeignKeyConstraints gives a partition.
 	 */
-	if (stmt->partbound != NULL && rel->rd_rel->relkind == RELKIND_RELATION)
+	if (inheritOids != NIL &&
+		(stmt->partbound == NULL || rel->rd_rel->relkind == RELKIND_RELATION))
 	{
-		Relation	newrel;
-
 		CommandCounterIncrement();
-		newrel = table_open(relationId, AccessShareLock);
-		progresql_backfill_spanning_indexes_for_attached_partition(newrel);
-		progresql_clone_referenced_fks_to_child(newrel);
-		table_close(newrel, AccessShareLock);
+		progresql_backfill_spanning_indexes_for_attached_partition(rel);
+		if (stmt->partbound == NULL)
+			progresql_clone_referenced_fks_to_child(rel);
 	}
 
 	/*
@@ -2338,12 +2311,11 @@ ExecuteTruncateGuts(List *explicit_rels,
 		pgstat_count_truncate(rel);
 
 		/*
-		 * Clean any ProgreSQL spanning index entries that pointed into this
-		 * partition.  TRUNCATE keeps the partition attached, so drop_map=false:
-		 * the partseq mapping must survive for future inserts.
+		 * ProgreSQL: retire the spanning entries that pointed into this
+		 * relation's old heap, and give it a fresh partseq (drop_map=false:
+		 * it stays in the hierarchy).
 		 */
-		if (rel->rd_rel->relispartition)
-			progresql_clean_spanning_indexes_for_partition(rel, false);
+		progresql_clean_spanning_indexes_for_partition(rel, false);
 	}
 
 	/* Now go through the hash table, and truncate foreign tables */
@@ -11622,8 +11594,8 @@ CloneFkReferenced(Relation parentRel, Relation partitionRel)
  * triggers of every foreign key that targets one of its spanning ancestors --
  * otherwise a DELETE/UPDATE on the new child would not fire those FK actions and
  * cross-child referential integrity would be silently lost on the new leaf.
- * This is the inheritance analogue of the CloneFkReferenced call that fires when
- * a partition is attached.  We clone from each spanning ancestor (a FK may
+ * This is the inheritance analogue of the CloneFkReferenced call stock makes
+ * for a new or attached partition.  We clone from each spanning ancestor (a FK may
  * target any level) and reuse CloneFkReferenced, so column-order divergence and
  * deeper sub-children are handled by the same machinery.
  */

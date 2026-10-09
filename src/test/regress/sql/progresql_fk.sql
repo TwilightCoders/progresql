@@ -89,4 +89,28 @@ DELETE FROM mp0 WHERE a=1 AND b=1;   -- CASCADE -> mc(1) gone
 SELECT count(*) AS mc_rows FROM mc;  -- 0
 DROP TABLE mc, mp CASCADE;
 
+-- A partition created after the FK takes exactly one copy of each
+-- referenced-side constraint and its action triggers, like its siblings, both
+-- directly under the root and under a sub-partitioned level.
+CREATE TABLE fp (id int NOT NULL, k int NOT NULL, j int NOT NULL)
+    PARTITION BY LIST (k);
+CREATE TABLE fp0 PARTITION OF fp FOR VALUES IN (0);
+CREATE TABLE fp1 PARTITION OF fp FOR VALUES IN (1) PARTITION BY LIST (j);
+CREATE TABLE fp1a PARTITION OF fp1 FOR VALUES IN (0);
+ALTER TABLE fp ADD PRIMARY KEY (id) GLOBAL;
+CREATE TABLE fpr (id int REFERENCES fp(id) ON DELETE CASCADE);
+CREATE TABLE fp2 PARTITION OF fp FOR VALUES IN (2);
+CREATE TABLE fp1b PARTITION OF fp1 FOR VALUES IN (1);
+SELECT c.relname, count(*) AS fks
+  FROM pg_constraint k JOIN pg_class c ON c.oid = k.confrelid
+ WHERE k.confrelid IN ('fp0'::regclass, 'fp2'::regclass,
+                       'fp1a'::regclass, 'fp1b'::regclass)
+ GROUP BY c.relname ORDER BY 1;
+SELECT c.relname, count(*) AS triggers
+  FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+ WHERE t.tgrelid IN ('fp0'::regclass, 'fp2'::regclass,
+                     'fp1a'::regclass, 'fp1b'::regclass)
+ GROUP BY c.relname ORDER BY 1;
+DROP TABLE fpr, fp CASCADE;
+
 DROP TABLE cc, cn, cr, p CASCADE;    -- drops p and its partitions (p0, p1, attached p2)

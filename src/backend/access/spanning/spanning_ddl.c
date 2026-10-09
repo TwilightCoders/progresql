@@ -368,9 +368,7 @@ spanning_retire_entries(Oid indexOid, int32 partseq)
  * spanning_queue_retire / spanning_retire_entries).  Retirement marks the
  * matching entries LP_DEAD; _bt_check_unique skips LP_DEAD items
  * (nbtinsert.c, the !ItemIdIsDead test in the leaf scan loop), so future
- * uniqueness checks correctly ignore them.  Physical removal happens lazily
- * via btree's simple/bottom-up deletion passes when pages are next modified,
- * or via VACUUM.
+ * uniqueness checks correctly ignore them.  VACUUM removes them physically.
  *
  * The marking is deferred to commit because an LP_DEAD page hint is not
  * transactional: doing it here would leave a live partition's keys retired
@@ -378,9 +376,8 @@ spanning_retire_entries(Oid indexOid, int32 partseq)
  * (key, partseq) via the index scan key is exact: no false positives,
  * no false negatives.
  *
- * drop_map: see the prototype in tablecmds.h.  DROP/DETACH pass true (retire
- * the partseq mapping); TRUNCATE passes false (the partition stays attached
- * and must keep its partseq).
+ * drop_map: DROP/DETACH/NO INHERIT pass true, deleting the relation's partseq
+ * map rows; TRUNCATE passes false, re-mapping it to a fresh partseq (below).
  */
 void
 progresql_clean_spanning_indexes_for_partition(Relation partRel, bool drop_map)
@@ -452,7 +449,7 @@ progresql_clean_spanning_indexes_for_partition(Relation partRel, bool drop_map)
 			if (!drop_map)
 			{
 				/*
-				 * TRUNCATE (#8): the partition stays attached, but its heap is
+				 * TRUNCATE: the partition stays attached, but its heap is
 				 * now a fresh relfilenode whose TIDs restart at (0,1).  The old
 				 * spanning entries are retired above only by a non-durable
 				 * LP_DEAD page hint; a crash that loses it would resurrect them,
