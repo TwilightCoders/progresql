@@ -5,8 +5,8 @@ spanning suites (`src/test/regress/sql/progresql_*`, the isolation specs
 `spanning-unique` / `spanning-detach`, and the recovery / subscription /
 pg_upgrade TAP tests). It exists because **a functional test only catches what it
 asserts** — silent corruption has to be caught by an independent oracle run over
-a stressed system. It is what was used to find, and then verify the fix for, the
-cross-partition uniqueness race (#34).
+a stressed system — here, the cross-partition uniqueness race that the
+`LOCKTAG_SPANNING_KEY` value lock closes.
 
 ## What it does
 
@@ -24,10 +24,10 @@ concurrent DML via `pgbench`, then checks **two independent oracles**:
 > **Why both?** `amcheck` validates that the btree is well-ordered on its actual
 > key `(user_cols…, partseq)`. A cross-partition duplicate is well-ordered at that
 > level — the violation is only at the *user-key* level — so **`amcheck` passes
-> even with duplicates present** (confirmed: the pre-fix code fails the invariant
-> while `amcheck` reports OK). The invariant catches the uniqueness violation;
-> `amcheck` catches the page/ordering corruption a faulty insert-positioning fix
-> would cause. Neither alone is sufficient.
+> even with duplicates present** (a build without the value lock fails the
+> invariant while `amcheck` reports OK). The invariant catches the uniqueness
+> violation; `amcheck` catches the page/ordering corruption faulty insert
+> positioning would cause. Neither alone is sufficient.
 
 The workload mix is weighted toward the dup-producing operations (single INSERT +
 cross-partition MOVE of a contended key), with DELETE / batch-INSERT / HOT-UPDATE
@@ -36,7 +36,7 @@ key's dead spanning entries must be allowed to accumulate so its run grows acros
 btree leaf pages — that is the geometry the race needs (two same-user-key inserts
 into different partitions landing on *different* pages, so the stock leaf-page
 write lock no longer serializes them). Aggressive autovacuum keeps the run on one
-page and masks the bug; a real workload hits the condition transiently between
+page and masks the race; a real workload hits the condition transiently between
 vacuum cycles.
 
 ## Usage
@@ -51,15 +51,15 @@ src/test/spanning/spanning_soak.sh --crash
 # milder, more "realistic" soak (wider key space, fewer clients)
 src/test/spanning/spanning_soak.sh --clients 8 --idspace 50000 --secs 300
 
-# DHR deferred-drain path: autovacuum-driven coalesced drains under load,
+# deferred-drain path: autovacuum-driven coalesced drains under load,
 # verifying every --round-secs (long runs)
 src/test/spanning/spanning_soak.sh --defer-vacuum --autovacuum on \
     --secs 21600 --round-secs 600
 
-# #38 deferred local-index path: per-leaf local index + heapallindexed amcheck
+# deferred local-index path: per-leaf local index + heapallindexed amcheck
 src/test/spanning/spanning_soak.sh --defer-vacuum --autovacuum on --local-index
 
-# #41 DDL-vs-drain: drop/recreate the tag spanning index under load + drains
+# DDL-vs-drain: drop/recreate the tag spanning index under load + drains
 src/test/spanning/spanning_soak.sh --defer-vacuum --autovacuum on --ddl-churn
 
 # connection churn: extra clients that reconnect every txn (-C)
@@ -75,9 +75,9 @@ Flags:
 | `--autovacuum on\|off` | off (default) is the race detector; on bounds bloat for long runs + drives the deferred drain |
 | `--round-secs N` | verify every N seconds (catch corruption when it happens, not just at the end) |
 | `--churn N` | N extra clients that open a fresh connection per txn (`pgbench -C`) |
-| `--defer-vacuum` | `spanning_defer_vacuum=on` — soak the DHR coalesced-drain path |
-| `--local-index` | add a per-leaf local index + `heapallindexed` amcheck it (the #38 oracle) |
-| `--ddl-churn` | drop/recreate the tag spanning index under load (the #41 drain-vs-DROP oracle) |
+| `--defer-vacuum` | `spanning_defer_vacuum=on` — soak the coalesced-drain path |
+| `--local-index` | add a per-leaf local index + `heapallindexed` amcheck it (the deferred local-index oracle) |
+| `--ddl-churn` | drop/recreate the tag spanning index under load (the drain-vs-DROP oracle) |
 | `--crash` | kill -9 mid-load on a durable (fsync) cluster, recover, then verify |
 | `--keep` / `--bindir DIR` | keep the throwaway cluster / point at a specific `bin/` |
 
@@ -90,16 +90,10 @@ The defaults are tuned to be a **detector**, not a gentle soak: a tight key spac
 
 ## Validated as a real oracle
 
-The harness was confirmed to actually catch the bug (a soak that can't fail is
-theater):
-
-| build | config | result |
-|---|---|---|
-| pre-fix `9d92004062` | idspace 300, 16 clients, 30s | **43 dup ids / 43 dup tags → FAIL** |
-| pre-fix `9d92004062` | idspace 100, 24 clients, 30s | **24 dups → FAIL** |
-| fix `1d94d3320e` | idspace 100, 24 clients | 0 dups, amcheck OK → PASS |
-| fix `1d94d3320e` | idspace 300, 16 clients | 0 dups, amcheck OK → PASS |
-| fix `1d94d3320e` | `--crash` (kill -9 mid-load) | 0 dups after recovery → PASS |
+A soak that cannot fail proves nothing, so the harness was checked against a
+build without the value lock: at idspace 100–300 with 16–24 clients it reports
+duplicate ids and tags within 30 seconds, while the same settings (and
+`--crash`) pass with zero duplicates and clean `amcheck` on a build with it.
 
 ## How this maps to how PostgreSQL itself is tested at scale
 

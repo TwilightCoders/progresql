@@ -3,7 +3,7 @@
 -- A spanning leaf has no local index for the spanning key, so its dead spanning
 -- entries are retired by progresql_vacuum_spanning_indexes during the leaf's own
 -- VACUUM.  The eager path (spanning_defer_vacuum = off, the default) reclaims
--- them in the same VACUUM, before the heap slots are reaped.  The deferred DHR
+-- them in the same VACUUM, before the heap slots are reaped.  The deferred
 -- drain (spanning_defer_vacuum = on) fails to retire them under sustained churn,
 -- so duplicate entries for a single live row accumulate -- phantom unique
 -- violations and index corruption.  This pins the correct (default) behavior:

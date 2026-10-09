@@ -87,9 +87,8 @@ SELECT id, count(*) FROM mld GROUP BY id HAVING count(*) > 1;                   
 -- Section 9b: a grandchild leaf added to the multi-level tree AFTER the spanning
 -- index exists must register its partseq via the ancestor walk -- its direct
 -- parent mld_us carries no spanning index of its own, so the partition
--- index-clone path (which only inspects the direct parent) misses it.  Before
--- the fix the new leaf got no partseq and failed closed ("no partseq for
--- partition") at the first INSERT.
+-- index-clone path (which only inspects the direct parent) misses it.  A leaf
+-- with no partseq fails closed ("no partseq for partition") at the first INSERT.
 CREATE TABLE mld_us_26 PARTITION OF mld_us
     FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
 INSERT INTO mld VALUES (3, 'us', '2026-06-01');  -- ok: new grandchild leaf is registered + usable
@@ -132,8 +131,8 @@ INSERT INTO dchild(id, ts) VALUES (2, '2026-01-04');  -- ok
 SELECT id, count(*) FROM dr GROUP BY id HAVING count(*) > 1;                      -- (none)
 -- Section 11b: a diamond leaf's dead spanning entries must be retired through the
 -- ancestor walk that reaches the spanning root via the leaf's non-first
--- inheritance parent (regression for a partition-only walk that missed such a
--- root and silently dropped its cleanup).  Under the default eager path, VACUUM
+-- inheritance parent (a walk over partition parents only would miss such a
+-- root and silently skip its cleanup).  Under the default eager path, VACUUM
 -- retires them in-line (progresql_vacuum_spanning_indexes), so the deferred drain
 -- finds nothing left to retire.  Confirm enforcement + integrity across the cycle.
 INSERT INTO dchild(id, ts) SELECT g, '2026-02-01' FROM generate_series(100, 120) g;

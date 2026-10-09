@@ -91,19 +91,19 @@ INSERT INTO progresql_data VALUES (1, 'after_truncate', '2024-02-01 00:00:00+00'
 SELECT id, kind FROM progresql_data WHERE id = 1;
 
 -- Section 12: without GLOBAL, a partitioned UNIQUE/PK still enforces the
--- old "must include the partition key" rule.
+-- stock "must include the partition key" rule.
 CREATE TABLE partonly (a int, b int) PARTITION BY RANGE (b);
 CREATE UNIQUE INDEX ON partonly (a);  -- should fail: a not in partition key
 DROP TABLE partonly;
 
--- Section 13: the legacy implicit handshake is retired -- a partitioned table
--- can no longer also INHERITS a base table (vanilla PostgreSQL behavior); the
--- only way to get a spanning index is the explicit GLOBAL keyword.
-CREATE TABLE legacy_base (id bigint, ts timestamptz NOT NULL);
-CREATE TABLE legacy (PRIMARY KEY (id)) INHERITS (legacy_base)
+-- Section 13: a partitioned table cannot also INHERITS a base table (stock
+-- PostgreSQL behavior), so declaring both does not produce a spanning index;
+-- the only way to get one is the explicit GLOBAL keyword.
+CREATE TABLE inh_base (id bigint, ts timestamptz NOT NULL);
+CREATE TABLE inh_part (PRIMARY KEY (id)) INHERITS (inh_base)
   PARTITION BY RANGE (ts);            -- ERROR: cannot create partitioned table
                                       --        as inheritance child
-DROP TABLE legacy_base;
+DROP TABLE inh_base;
 
 -- Section 14: spanning indexes and multi-level partitioning.
 -- A GLOBAL index built on a PRE-EXISTING multi-level tree is supported: the

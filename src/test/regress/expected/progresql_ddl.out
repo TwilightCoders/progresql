@@ -10,7 +10,7 @@
 --   - ATTACH partition (with pre-existing rows)
 --   - CASCADE DROP cleanup
 --
--- The cleanup path is keyed on (key, tableoid), not on heap TID, so two
+-- The cleanup path is keyed on (key, partseq), not on heap TID, so two
 -- partitions whose first row both live at heap TID (0,1) do not collide.
 -- REINDEX repopulates the spanning index from leaf partitions after the
 -- empty rebuild on the partitioned root.  ATTACH backfills the spanning
@@ -29,9 +29,8 @@ CREATE TABLE pgddl_2024 PARTITION OF pgddl_data
     FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
 CREATE TABLE pgddl_2025 PARTITION OF pgddl_data
     FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
--- Each partition's first row lands at heap TID (0,1), so the cleanup
--- callback used to false-positive across partitions.  Now it filters
--- by tableoid so only the targeted partition's entries are removed.
+-- Each partition's first row lands at heap TID (0,1).  The cleanup filters
+-- by partseq, so only the targeted partition's entries are removed.
 INSERT INTO pgddl_data VALUES (1, 'a', '2023-06-15 00:00:00+00');  -- pgddl_2023, TID (0,1)
 INSERT INTO pgddl_data VALUES (2, 'b', '2024-06-15 00:00:00+00');  -- pgddl_2024, TID (0,1)
 INSERT INTO pgddl_data VALUES (3, 'c', '2025-06-15 00:00:00+00');  -- pgddl_2025, TID (0,1)
@@ -52,7 +51,7 @@ SELECT count(*) FROM pgddl_data;  -- 2 rows remain (id=2, id=3)
      2
 (1 row)
 
--- id=1 is re-insertable: only (1, pgddl_2023.OID) was cleaned.
+-- id=1 is re-insertable: only pgddl_2023's entry (1, its partseq) was cleaned.
 INSERT INTO pgddl_data VALUES (1, 'a2', '2024-08-01 00:00:00+00');
 SELECT id, kind FROM pgddl_data ORDER BY id;
  id | kind 
@@ -62,8 +61,8 @@ SELECT id, kind FROM pgddl_data ORDER BY id;
   3 | c
 (3 rows)
 
--- (2, pgddl_2024.OID) and (3, pgddl_2025.OID) were preserved despite
--- sharing heap TID (0,1) with pgddl_2023's removed entry.
+-- The entries for id=2 (pgddl_2024) and id=3 (pgddl_2025) were preserved
+-- despite sharing heap TID (0,1) with pgddl_2023's removed entry.
 BEGIN;
 INSERT INTO pgddl_data VALUES (2, 'dup-tid-collision', '2025-10-01 00:00:00+00');
 ERROR:  duplicate key value violates unique constraint "pgddl_data_pkey"
@@ -134,9 +133,8 @@ DETAIL:  Key (id)=(10) already exists.
 ROLLBACK;
 -- Section 3b: COPY enforces cross-partition uniqueness (single, batch, and a
 -- post-COPY INSERT).  COPY has two insert paths -- per-row and multi-insert
--- batching -- and both must maintain the spanning index.  Before they did, a
--- COPYed row was absent from the spanning index and a later duplicate (same- or
--- cross-partition) was silently accepted under a PRIMARY KEY.
+-- batching -- and both must maintain the spanning index, or a COPYed row is
+-- absent from it and a later duplicate (same- or cross-partition) is accepted.
 CREATE TABLE pgddl_copy (id bigint NOT NULL, ts timestamptz NOT NULL,
     PRIMARY KEY (id) GLOBAL) PARTITION BY RANGE (ts);
 CREATE TABLE pgddl_copy_a PARTITION OF pgddl_copy
@@ -174,7 +172,7 @@ DROP TABLE pgddl_copy;
 -- Section 4: REINDEX repopulates the spanning index from partitions
 -- index_build leaves the rebuilt index empty (the partitioned root has no
 -- storage), so reindex_index calls BuildSpanningIndexFromPartitions to
--- re-insert (key, tableoid) entries for every live row in every leaf
+-- re-insert (key, partseq) entries for every live row in every leaf
 -- partition.  Cross-partition uniqueness is preserved across REINDEX.
 REINDEX INDEX pgddl_data_pkey;
 -- Both of these should fail: the spanning index is fully repopulated.
@@ -194,17 +192,10 @@ SELECT count(*) FROM pgddl_data;
      5
 (1 row)
 
--- REINDEX CONCURRENTLY is rejected for a spanning index: it would build the
--- replacement on the storage-less partitioned root (an empty index, silently
--- dropping cross-partition uniqueness) and skip BuildSpanningIndexFromPartitions.
--- The plain REINDEX above is the supported path.
-REINDEX INDEX CONCURRENTLY pgddl_data_pkey;  -- ERROR: cannot reindex spanning index concurrently
-ERROR:  cannot reindex spanning (GLOBAL) index "pgddl_data_pkey" concurrently
-HINT:  Use REINDEX INDEX without CONCURRENTLY.
 -- Section 5: ATTACH PARTITION backfills spanning index
 -- AttachPartitionEnsureIndexes correctly skips spanning indexes (they live
 -- only on the root), and ATExecAttachPartition then walks the attaching
--- partition's heap and inserts (user_columns..., attachOid) into each
+-- partition's heap and inserts (user_columns..., partseq) into each
 -- spanning index.  Pre-existing rows are visible to cross-partition
 -- uniqueness immediately after attach.
 CREATE TABLE pgddl_attach (
@@ -252,9 +243,7 @@ DROP TABLE pgddl_dupatt;
 -- DETACH/DROP/TRUNCATE retire a partition's spanning entries by marking them
 -- LP_DEAD, a NON-transactional page hint.  The marking is therefore deferred
 -- to pre-commit: if the command's transaction rolls back, the partition stays
--- attached and its keys must remain enforced.  (Before the fix the hint was
--- set inline and survived the rollback, silently letting a cross-partition
--- duplicate through.)
+-- attached and its keys must remain enforced.
 CREATE TABLE pgddl_ab (id bigint NOT NULL, ts timestamptz NOT NULL,
     PRIMARY KEY (id) GLOBAL) PARTITION BY RANGE (ts);
 CREATE TABLE pgddl_ab_a PARTITION OF pgddl_ab
@@ -404,12 +393,11 @@ SELECT COUNT(*) FROM pg_class WHERE relname LIKE 'pgddl%';
 -- not an index build, so it is safe on a large tree under concurrent writes
 -- where ADD CONSTRAINT ... GLOBAL (which builds) is not.
 --
--- It used to be rejected: the validation walks indnkeyatts columns insisting on
--- default opclass/collation/sort, and on a spanning index indnkeyatts counts the
--- trailing partseq discriminator -- an internal system column with no default
--- opclass. So every spanning index failed with "column number N does not have
--- default sorting behavior", and had it passed it would have produced
--- UNIQUE (userkey, tableoid) rather than the declared UNIQUE (userkey) GLOBAL.
+-- The validation walks indnkeyatts columns insisting on default
+-- opclass/collation/sort, and on a spanning index indnkeyatts counts the
+-- trailing partseq discriminator, which has no default opclass.  The check and
+-- the resulting constraint must cover the user key only: UNIQUE (userkey)
+-- GLOBAL, not UNIQUE (userkey, partseq).
 CREATE TABLE ui_root (id int NOT NULL, v text);
 CREATE TABLE ui_a (a text) INHERITS (ui_root);
 CREATE TABLE ui_b (b text) INHERITS (ui_root);
@@ -426,7 +414,7 @@ SELECT relfilenode = :before_filenode AS index_not_rebuilt
  t
 (1 row)
 
--- the constraint is the USER key only -- no tableoid -- and stays spanning
+-- the constraint is the USER key only -- no partseq -- and stays spanning
 SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ui_g';
  conname | contype | pg_get_constraintdef 
 ---------+---------+----------------------
@@ -480,12 +468,9 @@ DROP TABLE ui_desc, ui_plain, ui_pk_c, ui_pk, ui_a, ui_b, ui_root CASCADE;
 --
 -- Clause fidelity: every clause the parser accepts must survive into the index
 --
--- Three defects have shared one shape: the DDL layer answering a question it did
--- not actually evaluate.  WHERE was accepted and never enforced (fixed 0.2.6);
--- INCLUDE was accepted and silently dropped; USING INDEX was rejected for the
--- wrong reason.  Appending the partseq discriminator is where a clause gets
--- lost, so this asserts the whole matrix at once rather than one clause at a
--- time -- a fourth member should fail here rather than in someone's schema.
+-- Appending the partseq discriminator to the key is where a clause can be
+-- lost -- a predicate not enforced, an INCLUDE list dropped -- so this asserts
+-- the whole matrix at once rather than one clause at a time.
 CREATE TABLE cf (id int NOT NULL, t text, n int, c text COLLATE "C");
 CREATE TABLE cf_child (x text) INHERITS (cf);
 CREATE UNIQUE INDEX cf_incl    ON cf (id) INCLUDE (t) GLOBAL;

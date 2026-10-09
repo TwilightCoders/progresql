@@ -2,15 +2,13 @@
 -- ProgreSQL: partial (WHERE ...) spanning GLOBAL indexes
 --
 -- A GLOBAL index with a predicate must cover only the rows the predicate
--- accepts.  The failure this pins was silent OVER-enforcement: the predicate
--- was stored and echoed by pg_get_indexdef but never evaluated, so every row
--- was indexed and uniqueness applied across all of them -- a strictly tighter
--- constraint than the one declared, with no error.
+-- accepts.  A predicate stored and echoed by pg_get_indexdef but never
+-- evaluated would index every row and apply uniqueness across all of them -- a
+-- strictly tighter constraint than the one declared, with no error.
 --
 -- Both directions matter.  Under-enforcement (a qualifying row that fails to
 -- get an entry) would silently lose cross-partition uniqueness, which is worse
--- than the bug being fixed, so every "accepts" case below is paired with a
--- "still rejects" case.
+-- still, so every "accepts" case below is paired with a "still rejects" case.
 --
 
 -- ---------------------------------------------------------------- declarative

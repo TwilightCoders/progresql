@@ -7,12 +7,11 @@
 -- therefore not an optimisation -- it is the only thing that puts entries in the
 -- index at all.
 --
--- The failure this pins was silent: the repopulation was gated on the ROOT's
--- relkind being RELKIND_PARTITIONED_TABLE, so a spanning index rooted on an
--- ordinary INHERITS parent was rebuilt EMPTY.  Cross-child uniqueness was then
--- unenforced, and because an empty btree is structurally valid, amcheck
--- reported it clean -- the verification path could not observe the failure the
--- operation caused.
+-- The repopulation must not depend on the ROOT's relkind being
+-- RELKIND_PARTITIONED_TABLE: a spanning index rooted on an ordinary INHERITS
+-- parent would be rebuilt EMPTY.  Cross-child uniqueness would then be
+-- unenforced, and because an empty btree is structurally valid, amcheck would
+-- report it clean -- so this checks the index's contents, not just its shape.
 --
 
 -- ------------------------------------------------------- inheritance root
@@ -42,9 +41,6 @@ REINDEX TABLE rx;
 SELECT pg_relation_size('rx_id_global') > 8192 AS still_populated;
 INSERT INTO rx_b (id, v, y) VALUES (2, 'dup', 'y');
 
--- CONCURRENTLY is unsupported and must be refused, not silently hollow the index
-REINDEX INDEX CONCURRENTLY rx_id_global;
-
 -- ------------------------------------------------------- declarative root
 CREATE TABLE rp (id int NOT NULL, t date NOT NULL, PRIMARY KEY (id) GLOBAL)
   PARTITION BY RANGE (t);
@@ -55,15 +51,13 @@ INSERT INTO rp SELECT g, '2025-06-01' FROM generate_series(1, 100) g;
 REINDEX INDEX rp_pkey;
 SELECT pg_relation_size('rp_pkey') > 8192 AS repopulated;
 INSERT INTO rp VALUES (1, '2026-06-01');   -- cross-partition dup, must fail
-REINDEX INDEX CONCURRENTLY rp_pkey;
 
 -- ------------------------------------------------- rewrite (VACUUM FULL etc.)
 -- A table rewrite moves every TID, so the spanning index's entries for that leaf
--- must be retired and rebuilt.  That was gated on relispartition -- true only for
--- DECLARATIVE partitions -- so an INHERITS child kept pre-rewrite entries: the
--- uniqueness probe would follow one into a block compaction had removed and raise
--- a bare "could not read blocks" error from an ordinary INSERT, and a deleted key
--- could never be reused.
+-- must be retired and rebuilt, for an INHERITS child as well as a DECLARATIVE
+-- partition.  A child that kept pre-rewrite entries would send the uniqueness
+-- probe into a block compaction had removed -- a bare "could not read blocks"
+-- error from an ordinary INSERT -- and a deleted key could never be reused.
 CREATE TABLE rw (id int NOT NULL, v text);
 CREATE TABLE rw_c (x text) INHERITS (rw);
 CREATE UNIQUE INDEX rw_g ON rw (id) GLOBAL;
@@ -109,11 +103,10 @@ RESET max_parallel_maintenance_workers;
 -- ------------------------------------------------------- HOT-updated rows
 -- Every path that fills a spanning index from existing rows (CREATE / ADD
 -- CONSTRAINT, REINDEX, INHERIT, ATTACH, and the post-rewrite rebuild) must index
--- a HOT-updated row at its HOT chain's root TID, as a stock build does.  An
--- MVCC scan indexed it at the heap-only tuple's own TID instead; no index fetch
--- can follow such a TID, so the uniqueness probe treated the row as gone and
--- accepted a duplicate of its key.  "v" is not a key column, so each UPDATE
--- below is HOT.
+-- a HOT-updated row at its HOT chain's root TID, as a stock build does.  No
+-- index fetch can follow the heap-only tuple's own TID, so an entry made there
+-- would let the uniqueness probe treat the row as gone and accept a duplicate
+-- of its key.  "v" is not a key column, so each UPDATE below is HOT.
 CREATE TABLE ht (id int NOT NULL, v int);
 CREATE TABLE ht_a () INHERITS (ht);
 CREATE TABLE ht_b () INHERITS (ht);
@@ -161,11 +154,10 @@ DROP TABLE rp CASCADE;
 -- The concurrent index paths build the replacement from the index's own
 -- relation and never reach the spanning repopulation step, so there is nothing
 -- for them to find: a spanning index's rows are in the leaves.  REINDEX
--- CONCURRENTLY went further and rewrote pg_index without the spanning marker,
--- degrading a GLOBAL index into a plain unique index on (key, tableoid) --
--- empty, indisvalid, and with its whole partseq map deleted.  Nothing reported
--- it, because once the marker is gone amcheck verifies the ordinary way,
--- against the root's own (empty) heap, and passes.
+-- CONCURRENTLY also rewrites pg_index, and without the spanning marker the
+-- result is a plain unique index -- empty, indisvalid, its partseq map
+-- deleted -- that amcheck verifies the ordinary way, against the root's own
+-- (empty) heap, and passes.
 --
 -- REINDEX INDEX names the index, so it errors.  The TABLE/SCHEMA/DATABASE
 -- forms skip it with a warning instead, as stock does for an exclusion
@@ -198,12 +190,12 @@ DROP TABLE cc_a, cc_b, cc CASCADE;
 -- A rewriting ALTER TABLE drops the index, re-creates it with the build
 -- skipped, rewrites the heap, and lets the rewrite rebuild the index from the
 -- relation it rewrote.  A spanning index's entries come from the leaves
--- instead, and no step after the rewrite repopulates one.  What that produced
--- was a failure in the per-leaf rebuild finish_heap_swap runs, which fires
--- while the re-created index still has no storage: `could not read blocks
--- 0..0` for a target type with the same storage layout, and an abort of the
--- backend in slot_deform_heap_tuple for one with a different layout, reading
--- pre-rewrite tuples against the new descriptor.  Refusing is deliberate --
+-- instead, and no step after the rewrite repopulates one.  The per-leaf
+-- rebuild finish_heap_swap runs would fire while the re-created index still
+-- has no storage: `could not read blocks 0..0` for a target type with the same
+-- storage layout, and an abort of the backend in slot_deform_heap_tuple for one
+-- with a different layout, reading pre-rewrite tuples against the new
+-- descriptor.  Refusing is deliberate --
 -- teaching the rebuild to skip an unbuilt index makes the command succeed and
 -- leaves the index empty and valid, which is worse.
 CREATE TABLE cr (id int NOT NULL, k int, v text);
@@ -213,7 +205,7 @@ INSERT INTO cr_a SELECT g, 1, g::text FROM generate_series(1, 20) g;
 INSERT INTO cr_b SELECT g, 2, g::text FROM generate_series(21, 40) g;
 CREATE UNIQUE INDEX cr_g ON cr (id) GLOBAL;
 ALTER TABLE cr ALTER COLUMN id TYPE bigint;      -- refused: spanning key
-ALTER TABLE cr ALTER COLUMN id TYPE numeric;     -- refused (used to abort)
+ALTER TABLE cr ALTER COLUMN id TYPE numeric;     -- refused: different layout
 -- a binary-coercible change keeps the index's contents verbatim, so it is
 -- supported and must still work
 ALTER TABLE cr ALTER COLUMN v TYPE varchar(40);

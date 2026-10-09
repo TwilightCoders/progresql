@@ -1,18 +1,18 @@
--- #34 regression: cross-partition uniqueness must hold even when a single
+-- Cross-partition uniqueness must hold even when a single
 -- user key's entries span more than one btree leaf page.
 --
 -- A spanning (GLOBAL) index is one btree on the partitioned ROOT whose entries
 -- sort by (user_cols..., partseq).  Stock btree enforces uniqueness by holding
 -- the write lock on the one leaf page a key belongs to and scanning rightward
--- from the first page the value could be on.  Two things break for a spanning
--- index and are fixed in _bt_doinsert:
+-- from the first page the value could be on.  Two things differ for a spanning
+-- index, both handled in _bt_doinsert:
 --
---   1. The uniqueness descent used the FULL key (including the trailing
---      partseq), so inserting (uk, partseq=hi) could land PAST a live
---      (uk, partseq=lo) sitting on a left sibling, which the rightward-only
---      scan never revisits -> a duplicate admitted with NO concurrency.  The
---      fix descends the check with the user-key prefix so it lands on the
---      leftmost page of the user-key run.
+--   1. A uniqueness descent on the FULL key (including the trailing partseq)
+--      for (uk, partseq=hi) could land PAST a live (uk, partseq=lo) sitting on
+--      a left sibling, which the rightward-only scan never revisits -> a
+--      duplicate admitted with NO concurrency.  The check therefore descends
+--      with the user-key prefix so it lands on the leftmost page of the
+--      user-key run.
 --   2. Concurrent inserters of the same user key into different partitions land
 --      on different (uk, partseq) pages and so never share a buffer lock; a
 --      short-duration value lock (LOCKTAG_SPANNING_KEY) serializes them.  That
@@ -22,7 +22,7 @@
 -- The setup below moves a few hot keys across partitions hundreds of times with
 -- autovacuum disabled, accumulating dead (key, old-partseq) entries so each hot
 -- key's run grows across leaf pages, then asserts cross-partition uniqueness
--- still holds for those keys.  Before the fix this admitted silent duplicates.
+-- still holds for those keys.
 
 CREATE TABLE spanrun (id int NOT NULL, part int NOT NULL,
     PRIMARY KEY (id) GLOBAL) PARTITION BY LIST (part);

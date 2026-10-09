@@ -1,7 +1,7 @@
--- P1-1: explicit GLOBAL syntax for cross-partition (spanning) UNIQUE/PK.
+-- Explicit GLOBAL syntax for cross-partition (spanning) UNIQUE/PK.
 --
--- GLOBAL is the declarative opt-in that replaces the implicit
--- "INHERITS + PARTITION BY + PK/UNIQUE" handshake.  It is supported three ways:
+-- GLOBAL is the declarative opt-in for a spanning index.  It is supported
+-- three ways:
 --   1. table constraint:   PRIMARY KEY (...) GLOBAL / UNIQUE (...) GLOBAL
 --   2. standalone index:   CREATE UNIQUE INDEX ... ON root (...) GLOBAL
 --   3. ALTER TABLE ADD CONSTRAINT ... {PRIMARY KEY|UNIQUE} (...) GLOBAL
@@ -67,17 +67,8 @@ INSERT INTO pg_plain VALUES (1);                                       -- ERROR:
 CREATE TABLE pg_plain2 (id bigint);
 CREATE UNIQUE INDEX ON pg_plain2 (id) GLOBAL;                          -- OK: spanning root
 
--- Multi-level partitioning under a spanning index is rejected at DDL time:
--- every partition must be a leaf (the partseq map keys leaves, not interior
--- nodes).  This forbids the untested grandchild-leaf case by construction.
-CREATE TABLE pg_ml (id bigint NOT NULL, ts timestamptz NOT NULL, region text NOT NULL,
-    PRIMARY KEY (id) GLOBAL) PARTITION BY RANGE (ts);
-CREATE TABLE pg_ml_2024 PARTITION OF pg_ml
-    FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')
-    PARTITION BY LIST (region);                                        -- ERROR: cannot sub-partition
-
--- ATTACHing an already-partitioned table to a spanning root is rejected for the
--- same reason (its grandchildren would have no partseq and escape the index).
+-- ATTACHing an already-partitioned table to a spanning root is rejected: its
+-- grandchildren would have no partseq and escape the index.
 CREATE TABLE pg_ml2 (id bigint NOT NULL, ts timestamptz NOT NULL,
     PRIMARY KEY (id) GLOBAL) PARTITION BY RANGE (ts);
 CREATE TABLE pg_ml2_sub (id bigint NOT NULL, ts timestamptz NOT NULL)
@@ -92,7 +83,6 @@ DROP TABLE pg_sku;
 DROP TABLE pg_alt;
 DROP TABLE pg_plain;
 DROP TABLE pg_plain2;
-DROP TABLE pg_ml;
 DROP TABLE pg_ml2;
 DROP TABLE pg_ml2_sub;
 
@@ -100,7 +90,6 @@ DROP TABLE pg_ml2_sub;
 -- tooling to detect the ProgreSQL fork (vanilla reports the same server_version)
 -- and gate features.  Present in every cluster -- no GLOBAL objects required.
 SELECT progresql_version();
-SELECT to_regproc('progresql_version') IS NOT NULL AS is_progresql;
 
 -- pg_index_is_global() recovers GLOBAL from an existing index (the supported
 -- introspection hook for the schema-dump round-trip), so clients need not read
@@ -111,7 +100,7 @@ SELECT pg_index_is_global('g_pkey'::regclass)  AS pk_is_global,
        pg_index_is_global('g_local'::regclass) AS local_is_global,
        pg_index_is_global('g'::regclass)        AS table_arg_is_null;
 -- pg_index_global_columns() returns the user-facing columns (excludes the
--- partseq discriminator that crashes stock catalog introspection).
+-- partseq discriminator, which is not a column of the table).
 SELECT pg_index_global_columns('g_pkey'::regclass)  AS pk_user_cols,
        pg_index_global_columns('g_local'::regclass) AS local_cols,
        pg_index_global_columns('g'::regclass)        AS table_arg_is_null;

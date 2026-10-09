@@ -1,5 +1,5 @@
 # ProgreSQL: adding a spanning (GLOBAL) index to a populated partitioned table
-# must invalidate the LEAF relcaches in other backends (#42).
+# must invalidate the LEAF relcaches in other backends.
 #
 # When a spanning index is added, every leaf partition's hot-blocking attribute
 # set gains the spanning key columns (progresql_add_spanning_hotblocking_attrs),

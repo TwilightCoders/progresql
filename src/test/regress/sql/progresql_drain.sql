@@ -1,4 +1,4 @@
--- DHR coalesced spanning-index drain (E5).
+-- Deferred, coalesced spanning-index drain.
 --
 -- Exercises spanning_defer_vacuum + pg_drain_spanning_index(): a leaf VACUUM
 -- enqueues its dead spanning entries (leaving heap slots LP_DEAD) instead of
@@ -93,7 +93,7 @@ CREATE TABLE drq_plain (x int PRIMARY KEY);
 SELECT pg_drain_spanning_index('drq_plain_pkey'::regclass);
 DROP TABLE drq_plain;
 
--- #38: a spanning leaf WITH a local index IS deferred under spanning_defer_vacuum.
+-- A spanning leaf WITH a local index is deferred too under spanning_defer_vacuum.
 -- The leaf VACUUM enqueues without scanning ANY index (local or spanning); the
 -- coalesced drain later removes the LOCAL index entries for the dead slots too
 -- (spanning_drain_vacuum_local_indexes) BEFORE reaping, so a reaped-then-reused
@@ -108,8 +108,8 @@ CREATE TABLE li0 PARTITION OF li FOR VALUES IN (0) WITH (autovacuum_enabled = fa
 CREATE INDEX li0_v ON li0 (v);
 INSERT INTO li SELECT g, g FROM generate_series(1, 500) g;
 DELETE FROM li WHERE id <= 250;
-VACUUM li0;                                  -- local-index leaf -> NOW deferred (#38)
--- Enqueued: the spanning PK has a pending drain row for li0 (was 0 pre-#38).
+VACUUM li0;                                  -- local-index leaf -> deferred
+-- Enqueued: the spanning PK has a pending drain row for li0.
 SELECT count(*) > 0 AS enqueued FROM pg_spanning_drainq
   WHERE sdq_idxid = 'li_pkey'::regclass;     -- expect t
 -- Coalesced drain: retire spanning AND local-index entries for the dead slots,
@@ -181,11 +181,11 @@ SELECT count(*) AS drainq_after_drop FROM pg_spanning_drainq
 DROP TABLE dq CASCADE;
 DROP TABLE dq_a;   -- the detached partition, now standalone
 
--- Multi-spanning-index root-coordinated drain (#40 regression).  With more than
--- one spanning index on a table the heap is SHARED, so a partition's dead slot
--- may be reaped only after EVERY spanning index has retired its entry for it.  A
--- per-index drain that reaped after clearing only its own entries orphaned the
--- sibling index's entries -- a reuse trap that duplicated entries in the other
+-- Multi-spanning-index root-coordinated drain.  With more than one spanning
+-- index on a table the heap is SHARED, so a partition's dead slot may be reaped
+-- only after EVERY spanning index has retired its entry for it.  A per-index
+-- drain that reaped after clearing only its own entries would orphan the
+-- sibling index's entries -- a reuse trap that duplicates entries in the other
 -- index (amcheck "item order invariant violated").  The drain is therefore
 -- root-coordinated: draining ONE spanning index drains ALL of them against one
 -- per-partition LP_DEAD set and clears the whole root's queue.  The structural
@@ -203,8 +203,7 @@ VACUUM mi1;
 SELECT sdq_idxid::regclass::text AS idx, count(*) AS rows
   FROM pg_spanning_drainq GROUP BY 1 ORDER BY 1;
 -- Drain via ONE index: root-coordination must drain the SIBLING too, clearing
--- the ENTIRE queue.  Pre-#40-fix this left mi_tag_key's rows (and reaped slots
--- whose mi_tag_key entries then orphaned).
+-- the ENTIRE queue, not leave mi_tag_key's rows behind.
 SELECT pg_drain_spanning_index('mi_pkey'::regclass) > 0 AS retired_some;
 SELECT count(*) AS drainq_rows_after FROM pg_spanning_drainq;   -- expect 0
 -- No app-level duplicates on either spanning key; deleted keys reinsert; live

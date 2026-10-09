@@ -1,15 +1,10 @@
--- C1-D will add this to parallel_schedule; RED until the discriminator flip.
---
--- Demonstrates the VACUUM TID-collision the partseq discriminator fixes.
--- The spanning-index vacuum (vacuumlazy.c) deletes entries by heap TID alone.
--- Because every partition has its own TID address space, a dead TID in one
--- partition can equal a LIVE TID in a sibling partition, so vacuuming the first
--- partition can wrongly delete the sibling's still-live spanning entry --
--- silently losing cross-partition uniqueness enforcement.  Under C1-D the
--- bulkdelete is filtered by partseq, so only the vacuumed partition's entries
--- are eligible.  This test asserts the sibling's uniqueness entry survives.
---
--- It is intentionally NOT in parallel_schedule until C1-D makes it pass.
+-- Every partition has its own TID address space, so a dead TID in one
+-- partition can equal a LIVE TID in a sibling partition.  A spanning-index
+-- vacuum that matched entries by heap TID alone would delete the sibling's
+-- still-live entry, silently losing cross-partition uniqueness enforcement;
+-- the bulkdelete (vacuumlazy.c) is therefore filtered by partseq, so only the
+-- vacuumed partition's entries are eligible.  This test asserts the sibling's
+-- uniqueness entry survives.
 CREATE TABLE vc (id bigint NOT NULL, ts timestamptz NOT NULL,
     PRIMARY KEY (id) GLOBAL) PARTITION BY RANGE (ts);
 CREATE TABLE vc_2024 PARTITION OF vc FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');

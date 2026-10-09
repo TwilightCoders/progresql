@@ -1,4 +1,4 @@
--- P0 regression: HOT updates must not corrupt a spanning index.
+-- HOT updates must not corrupt a spanning index.
 --
 -- A spanning (GLOBAL) index lives on the partitioned ROOT; a leaf partition has
 -- no LOCAL index on the spanning-key columns.  Without special handling, an
@@ -8,7 +8,7 @@
 -- TID is still a live heap chain.  That stale entry is a permanent false
 -- cross-partition uniqueness conflict that vacuum can never reclaim.
 --
--- The fix makes the spanning index's key columns HOT-blocking on the leaf, so a
+-- The spanning index's key columns are therefore HOT-blocking on the leaf, so a
 -- spanning-key change is a non-HOT update: the old tuple dies normally and its
 -- spanning entry becomes reclaimable.  These tests assert the *behavior* (no
 -- false conflicts, no lost conflicts) rather than the HOT counter, so they are
@@ -23,7 +23,7 @@ CREATE TABLE hot_span_b PARTITION OF hot_span
 INSERT INTO hot_span VALUES (1, 'a', '2024-06-01');
 UPDATE hot_span SET code = 'b' WHERE id = 1;
 -- The freed key 'a' must be re-insertable in a sibling partition (no live 'a').
--- Before the fix this was wrongly rejected by a stale spanning entry.
+-- A stale spanning entry would wrongly reject this.
 INSERT INTO hot_span VALUES (2, 'a', '2025-06-01');   -- must SUCCEED
 -- The new key 'b' is live, so a cross-partition duplicate must be rejected.
 INSERT INTO hot_span VALUES (3, 'b', '2025-06-01');   -- must ERROR
@@ -65,10 +65,9 @@ DROP TABLE hot_span;
 -- to another page (a "cold" update); heap_hot_search_buffer cannot reach the new
 -- page from the original entry's chain root.  The spanning maintenance must then
 -- insert a fresh entry for the new tuple -- exactly as a local index would on a
--- cold update.  Before the fix it keyed the skip on "did the unique key change?"
--- instead of HOT-vs-cold, so a page-full cold UPDATE of a non-key column was
--- misclassified as HOT and dropped, silently losing cross-partition enforcement
--- and admitting duplicates.
+-- cold update.  The skip must be keyed on HOT-vs-cold, not on "did the unique
+-- key change?", or a page-full cold UPDATE of a non-key column is treated as
+-- HOT and its entry dropped, silently admitting duplicates.
 CREATE TABLE hot_churn (id bigint NOT NULL, ts timestamptz NOT NULL, payload text,
     PRIMARY KEY (id) GLOBAL) PARTITION BY RANGE (ts);
 CREATE TABLE hot_churn_a PARTITION OF hot_churn FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');

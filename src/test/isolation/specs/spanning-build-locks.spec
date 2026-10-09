@@ -2,20 +2,19 @@
 # writers on every LEAF, and must index every row a leaf holds, not only those
 # visible to the building transaction's snapshot.
 #
-# A spanning index is defined on the root, but its rows live in the leaves.
-# The build locked only the root, so a leaf stayed writable throughout, and it
-# scanned the leaves under an MVCC snapshot.
+# A spanning index is defined on the root, but its rows live in the leaves, so
+# locking only the root would leave every leaf writable during the build, and an
+# MVCC scan of the leaves would miss rows outside the build's snapshot.
 #
 # CREATE INDEX (ShareLock on the root, which a leaf writer does not conflict
-# with): a row written to a leaf before the index committed was written by a
-# backend that could not yet see the index, so it never got an entry.  The build
-# now holds ShareLock on each leaf until commit, so the insert waits and then
-# maintains the index.
+# with): a row written to a leaf before the index commits is written by a
+# backend that cannot yet see the index, so it would get no entry.  The build
+# therefore holds ShareLock on each leaf until commit, so the insert waits and
+# then maintains the index.
 #
 # REINDEX in a REPEATABLE READ transaction: a row committed after that
-# transaction took its snapshot was invisible to the rebuild and was dropped
-# from the index.  The rebuild now scans as a stock index build does
-# (SnapshotAny), so the row is kept.
+# transaction took its snapshot is invisible to an MVCC scan.  The rebuild scans
+# as a stock index build does (SnapshotAny), so the row is kept.
 #
 # In both cases the proof is a duplicate of the concurrently inserted key into
 # a different leaf, which the index must reject.

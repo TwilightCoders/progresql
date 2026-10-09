@@ -1,4 +1,4 @@
--- FOREIGN KEY references to a spanning (GLOBAL) primary/unique key (#33).
+-- FOREIGN KEY references to a spanning (GLOBAL) primary/unique key.
 --
 -- A spanning index is a single btree on the partitioned ROOT whose key is
 -- (user_cols..., partseq); it has NO per-partition child index.  Two things make
@@ -19,8 +19,7 @@ CREATE TABLE p (id int NOT NULL, k int NOT NULL,
 CREATE TABLE p0 PARTITION OF p FOR VALUES IN (0);
 CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
 INSERT INTO p VALUES (1,1),(2,1),(3,0),(4,1),(5,0);
--- FK creation against a spanning PK now succeeds (was "no unique constraint
--- matching given keys").  One child per ON DELETE action.
+-- FK creation against a spanning PK succeeds.  One child per ON DELETE action.
 CREATE TABLE cc (cid int PRIMARY KEY, pid int REFERENCES p(id) ON DELETE CASCADE);
 CREATE TABLE cn (cid int PRIMARY KEY,
     pid int REFERENCES p(id) ON DELETE SET NULL ON UPDATE CASCADE);

@@ -1,4 +1,4 @@
--- ProgreSQL C1: pg_index_partition partseq allocation, stability, and cleanup.
+-- ProgreSQL: pg_index_partition partseq allocation, stability, and cleanup.
 --
 -- partseq is the index-local partition sequence number recorded in
 -- pg_index_partition for each partition that joins a spanning index's domain.
@@ -62,12 +62,11 @@ WHERE indpartidxid = 'psq_pkey'::regclass
 ORDER BY indpartseq;
 
 -- Detaching the HIGHEST-numbered partition must NOT free its number for reuse.
--- The original MAX(indpartseq)+1 allocator scanned only surviving rows, so
--- detaching the top partition lowered the maximum and the next joiner reused the
--- freed number -- silently aliasing a departed partition's stored partseq to a
--- later one.  The persistent pg_spanning_seq counter is never lowered, so the
--- number is never reused.  (A non-highest DETACH, exercised above, passes either
--- way and so does not cover this; this case is the regression guard.)
+-- An allocator computing MAX(indpartseq)+1 over surviving rows would hand the
+-- freed number to the next joiner -- silently aliasing a departed partition's
+-- stored partseq to a later one.  The persistent pg_spanning_seq counter is
+-- never lowered, so the number is never reused.  (A non-highest DETACH,
+-- exercised above, would not distinguish the two.)
 ALTER TABLE psq DETACH PARTITION psq_2027;  -- frees the highest partseq (4)
 
 CREATE TABLE psq_2028 (id bigint NOT NULL, ts timestamptz NOT NULL);
@@ -85,7 +84,7 @@ SELECT spseqnext FROM pg_spanning_seq WHERE spseqidxid = 'psq_pkey'::regclass;
 -- TRUNCATE re-maps the (still-attached) partition to a FRESH partseq, retiring
 -- the old number: the truncated heap's stale spanning entries become
 -- unresolvable, which is what makes TRUNCATE crash-durable (a lost LP_DEAD hint
--- can no longer resurrect a *resolving* entry that would alias a reused TID).
+-- cannot resurrect a *resolving* entry that would alias a reused TID).
 -- psq_2024 holds partseq 1; after TRUNCATE it must get 6 (the counter), not keep 1.
 TRUNCATE psq_2024;
 SELECT indpartseq, indpartrelid::regclass

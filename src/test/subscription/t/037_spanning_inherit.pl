@@ -2,7 +2,7 @@
 
 # ProgreSQL: logical replication must maintain a spanning (GLOBAL) index on the
 # subscriber when the spanned table is a table-INHERITS hierarchy.  Unlike a
-# declarative partitioned table (031_spanning), inheritance children are
+# declarative partitioned table (036_spanning), inheritance children are
 # *separate* logical-replication relations -- there is no publish_via_partition_
 # root -- so the publication lists them via FOR ALL TABLES and the apply worker
 # writes each leaf directly.  Each apply (initial COPY sync + streamed

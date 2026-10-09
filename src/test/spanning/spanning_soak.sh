@@ -27,7 +27,7 @@
 #                    [--churn N] [--defer-vacuum] [--crash] [--keep] [--bindir DIR]
 #
 # Defaults: 16 clients, 4 jobs, 60s, 4 partitions, idspace 500, autovacuum off
-# (the corruption detector); --defer-vacuum soaks the DHR coalesced-drain path
+# (the corruption detector); --defer-vacuum soaks the coalesced-drain path
 # instead of the eager per-leaf spanning vacuum.
 #
 # src/test/spanning/spanning_soak.sh
@@ -36,8 +36,9 @@ set -uo pipefail
 
 # Defaults are tuned to be a reliable corruption DETECTOR, not a gentle soak: a
 # tight key space + high client count maximizes same-user-key cross-partition
-# collisions (the #34 race).  At these settings the pre-fix code fails within
-# ~30s; widen --idspace / drop --clients for a milder, more "realistic" soak.
+# collisions.  At these settings a build without the spanning-key value lock
+# fails within ~30s; widen --idspace / drop --clients for a milder, more
+# "realistic" soak.
 CLIENTS=16; JOBS=4; SECS=60; PARTS=4; IDSPACE=500; CRASH=0; KEEP=0
 AUTOVAC=off; ROUND_SECS=0; CHURN=0; DEFER=0; LOCALIDX=0; DDLCHURN=0
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,9 +54,9 @@ while [ $# -gt 0 ]; do
     --autovacuum) AUTOVAC=$2; shift 2;;   # on|off (off = corruption detector)
     --round-secs) ROUND_SECS=$2; shift 2;; # verify every N secs (long runs)
     --churn) CHURN=$2; shift 2;;           # N extra clients that reconnect per txn (-C)
-    --defer-vacuum) DEFER=1; shift;;       # spanning_defer_vacuum=on (soak the DHR drain path)
-    --local-index) LOCALIDX=1; shift;;     # add a per-leaf local index (soak the #38 deferred local-index path)
-    --ddl-churn) DDLCHURN=1; shift;;       # drop/recreate the tag spanning index under load (soak #41 drain-vs-DROP)
+    --defer-vacuum) DEFER=1; shift;;       # spanning_defer_vacuum=on (soak the coalesced-drain path)
+    --local-index) LOCALIDX=1; shift;;     # add a per-leaf local index (soak the deferred local-index path)
+    --ddl-churn) DDLCHURN=1; shift;;       # drop/recreate the tag spanning index under load (soak drain-vs-DROP)
     --crash) CRASH=1; shift;;
     --keep) KEEP=1; shift;;
     --bindir) BINDIR=$2; shift 2;;
@@ -108,7 +109,7 @@ start_cluster() {
   else
     av_opts="-c autovacuum=off"
   fi
-  # DHR drain path: defer the spanning-index vacuum to the coalesced drain.  This
+  # Coalesced-drain path: defer the spanning-index vacuum to the drain.  This
   # exercises the enqueue + reap-suppression + drain (and, with autovacuum on, the
   # work-item/launcher drain trigger) under stress, instead of the eager path.
   local defer_opts=""
@@ -146,7 +147,7 @@ fi
   for p in $(seq 0 $((PARTS-1))); do
     echo "CREATE TABLE st_$p PARTITION OF st FOR VALUES IN ($p);"
   done
-  # A per-leaf LOCAL index makes the leaves nindexes>0, exercising the #38
+  # A per-leaf LOCAL index makes the leaves nindexes>0, exercising the
   # deferred local-index drain path (the drain must vacuum this index for the
   # dead set before reaping).  Indexing payload (the HOT-update column) also
   # forces those updates cold, producing more dead tuples -> more drain work.
@@ -191,11 +192,11 @@ PLPGSQL
 rm -f /tmp/spanning_soak_setup.$$
 echo "SELECT op();" > "$RUN/op.sql"
 
-# DDL churn (#41): repeatedly DROP and re-CREATE the tag spanning index while the
+# DDL churn: repeatedly DROP and re-CREATE the tag spanning index while the
 # load (and, with --defer-vacuum, the coalesced drains) run.  The short window
 # where st_tag_key is absent lets a drain that snapshotted the root's index list
-# BEFORE the drop hit the try_index_open()/try_table_open() NULL paths (the #40
-# concurrent-DROP hardening), and exercises RemoveSpanningDrainqForIndex on drop +
+# BEFORE the drop hit the try_index_open()/try_table_open() NULL paths, and
+# exercises RemoveSpanningDrainqForIndex on drop +
 # the backfill on re-create.  Safe under load: the PK on id makes tag (= 't'||id)
 # unique by construction, so the re-create's UNIQUE backfill never finds a dup.
 ddl_churn_loop() {   # $1 = duration
@@ -281,7 +282,7 @@ verify() {     # echoes FAIL lines; returns nonzero on any failure
     fi
     rm -f /tmp/amck.$$
   done
-  # Structural oracle for the #38 deferred local-index path: amcheck every leaf's
+  # Structural oracle for the deferred local-index path: amcheck every leaf's
   # LOCAL index.  An unsafe reap (freeing a slot whose local entry the drain
   # failed to retire) shows up here as a dangling/duplicated entry ("item order
   # invariant violated" / "heap tuple ... not found in index").

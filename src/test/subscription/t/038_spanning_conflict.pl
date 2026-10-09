@@ -7,15 +7,16 @@
 #
 # A spanning leaf has no local unique index; the only thing enforcing uniqueness
 # is the spanning index on the partitioned root, which the apply worker maintains
-# out-of-band (ExecInsertSpanningIndexTuples).  Before the fix that path raised a
-# bare unique violation OUTSIDE CheckAndReportConflict, so the apply worker logged
-# an opaque apply_error and retried forever -- the conflict never reached PG18's
-# conflict detection (all confl_* stayed 0), so it was neither observable nor
-# resolvable.  This test pins parity with a normal unique index: both classify.
+# out-of-band (ExecInsertSpanningIndexTuplesApply).  A conflict there must be
+# reported through conflict detection like any other; raised as a bare unique
+# violation, the apply worker would log an opaque apply_error and retry forever
+# with every confl_* counter at 0, so the conflict would be neither observable
+# nor resolvable.  This test pins parity with a normal unique index: both
+# classify.
 #
 # A control table with an ordinary PRIMARY KEY (on its own subscription) proves
 # the harness actually observes classification; the spanning table (on its own
-# subscription) is the regression under test.
+# subscription) is the case under test.
 
 use strict;
 use warnings FATAL => 'all';
@@ -61,8 +62,9 @@ $sub->wait_for_subscription_sync($pub, 's_span');
 
 # Wait until the apply worker for $subname has attempted the conflicting change
 # (apply_error_count moves off zero regardless of whether the conflict is
-# classified), then return the confl_insert_exists counter.  Pre-fix the spanning
-# path bumps only apply_error_count; post-fix it also bumps confl_insert_exists.
+# classified), then return the confl_insert_exists counter.  An unclassified
+# failure bumps only apply_error_count; a classified conflict also bumps
+# confl_insert_exists.
 sub confl_insert_after_attempt
 {
 	my ($subname) = @_;
@@ -83,8 +85,8 @@ cmp_ok(confl_insert_after_attempt('s_ctrl'), '>=', 1,
 
 # --- Spanning: a CROSS-PARTITION conflict must be classified the same way. ---
 # Local id=100 in t_a; a replicated insert of id=100 into t_b collides only on the
-# root spanning index.  Pre-fix this is an unclassified apply_error; post-fix it
-# is confl_insert_exists.
+# root spanning index, and must be counted as confl_insert_exists, not as an
+# unclassified apply_error.
 $sub->safe_psql('postgres', "INSERT INTO t VALUES (100, '2024-06-01', 'local');");
 $pub->safe_psql('postgres', "INSERT INTO t VALUES (100, '2025-06-01', 'remote');");
 cmp_ok(confl_insert_after_attempt('s_span'), '>=', 1,

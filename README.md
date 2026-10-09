@@ -213,7 +213,7 @@ make -C src/test/regress check \
 make -C src/test/isolation check                           # 124, the spanning-* specs
 make -C contrib/amcheck check                              # 4 + 298 TAP
 make -C src/test/subscription check \
-     PROVE_TESTS='t/03[123]_spanning*.pl'                  # 16, logical replication
+     PROVE_TESTS='t/03[678]_spanning*.pl'                  # 16, logical replication
 make -C src/test/recovery check \
      PROVE_TESTS='t/0[45][90]_spanning*.pl'                # 27, crash and WAL
 make -C src/bin/pg_dump check    PROVE_TESTS='t/006_*.pl'  # 19, dump/restore shape
@@ -367,9 +367,9 @@ A focused diff on top of `REL_18_STABLE`
   `progresql_concurrency`, `progresql_drain`, `progresql_fk`, `progresql_inherit`,
   `progresql_dumpdef`), plus **122/122** isolation tests.
 - **TAP**: `recovery/049_spanning_crash` (crash recovery, 17/17) and
-  `subscription/031_spanning` (logical replication, 7/7) pass, with inheritance
+  `subscription/036_spanning` (logical replication, 7/7) pass, with inheritance
   variants `recovery/050_spanning_inherit_crash` and
-  `subscription/032_spanning_inherit` extending both to `INHERITS` trees.
+  `subscription/037_spanning_inherit` extending both to `INHERITS` trees.
 - **Soak-verified** (cassert + `amcheck` oracle): the cross-partition uniqueness
   race, the deferred-vacuum drain (6 h scale + a 24-partition run), 25 crash/
   recover cycles, local-index leaves, and concurrent index DROP/CREATE during a
@@ -407,7 +407,7 @@ One required setting: because a spanning-PK leaf has no local primary key,
 **`REPLICA IDENTITY FULL`**. INSERT replicates without it.
 
 This is validated end-to-end (a live master→replica→rebuild drill, and the
-`031_spanning` TAP test). Full runbook, including the restore recipe and
+`036_spanning` TAP test). Full runbook, including the restore recipe and
 monitoring, in [`docs/disaster-recovery.md`](./docs/disaster-recovery.md).
 
 ## Running one in production

@@ -2,12 +2,10 @@
 -- progresql_invariants: assert the spanning index's invariants after every
 -- operation that mutates the tree.
 --
--- The other progresql_* suites each pin a specific defect. This one exists
--- because of how those defects were found: four by auditing for a pattern,
--- three by measuring an invariant, none by anything failing loudly. A feature
--- whose failures are silent by construction cannot be covered by waiting for a
--- symptom -- there is no symptom -- so this walks the operation surface and
--- after each step asserts the four properties that must always hold.
+-- The other progresql_* suites each test a specific operation. A spanning
+-- index's failures are silent by construction -- a hollow or stale index
+-- raises no error -- so this walks the operation surface and after each step
+-- asserts the four properties that must always hold.
 --
 -- Each step prints nothing when healthy: the assert returns only the invariants
 -- that FAILED, so expected output is "(0 rows)" and a regression is a diff that
@@ -18,7 +16,6 @@
 --   marker set          -- an index that stopped spanning is invisible to every
 --                          other check: they then verify it the ordinary way,
 --                          against the root's own (empty) heap, and pass.
---                          REINDEX ... CONCURRENTLY used to do exactly that.
 --   every leaf mapped   -- a storage-bearing table with no partseq holds rows
 --                          the index cannot describe.
 --   no entry shortfall  -- rows no entry covers. One-directional on purpose: a

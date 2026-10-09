@@ -3,9 +3,11 @@
 # ProgreSQL: crash recovery of cross-partition ("spanning") unique indexes.
 #
 # The fork adds no custom WAL or resource managers: a spanning index is an
-# ordinary btree on the partitioned root, and cross-partition uniqueness reuses
-# btree's page-locked _bt_check_unique.  Crash recovery is therefore expected to
-# be correct "by reuse" of the standard btree+heap WAL.  This test crashes the
+# ordinary btree on the partitioned root, and cross-partition uniqueness is
+# checked by btree's _bt_check_unique under a short-duration heavyweight value
+# lock (LOCKTAG_SPANNING_KEY) taken in _bt_doinsert, which holds no state across
+# a crash.  Crash recovery is therefore expected to be correct "by reuse" of the
+# standard btree+heap WAL.  This test crashes the
 # server with an immediate stop and, after WAL replay, asserts:
 #   1. committed rows and their spanning-index entries survive the crash;
 #   2. cross-partition uniqueness is still enforced (no duplicate slips in);
@@ -13,7 +15,7 @@
 #      no phantom entry that blocks or duplicates a later insert of that key;
 #   4. the pg_index_partition discriminator map is intact after recovery.
 #
-# A second scenario covers finding #8: TRUNCATE of a spanning partition re-maps
+# A second scenario covers TRUNCATE: TRUNCATE of a spanning partition re-maps
 # it to a fresh partseq (a WAL-logged catalog change), so after a crash that may
 # lose the non-durable LP_DEAD retirement hint, the truncated heap's stale
 # entries are unresolvable and cannot alias a reused TID in the refilled heap.
@@ -103,7 +105,7 @@ is( $node->safe_psql('postgres',
 $bg->quit;
 
 # ---------------------------------------------------------------------------
-# Finding #8: TRUNCATE retirement is crash-durable.
+# TRUNCATE retirement is crash-durable.
 #
 # TRUNCATE of a spanning partition resets the partition's relfilenode (heap TIDs
 # restart at (0,1)) and must retire the partition's old spanning entries.  If
@@ -134,7 +136,7 @@ my $partseq_before = $node->safe_psql(
 
 # TRUNCATE t_a (commits the re-map to a fresh partseq), then crash with no
 # shutdown checkpoint so the deferred LP_DEAD retirement hint is not guaranteed
-# on disk -- exactly the window finding #8 depends on.
+# on disk -- the window this scenario exercises.
 $node->safe_psql('postgres', 'TRUNCATE t_a');
 $node->stop('immediate');
 $node->start;

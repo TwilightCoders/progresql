@@ -168,11 +168,9 @@ SELECT bt_index_check('varlena_bug_idx', true);
 --
 -- A spanning index's table is the root, which for a declarative parent has no
 -- storage at all -- so the fingerprint pass cannot scan it and instead walks the
--- tree's LEAVES, stamping each leaf's partseq into the key it probes.  This used
--- to be refused outright, which meant the only check available on this index
--- class was structural; an EMPTY spanning index is structurally valid, so
--- bt_index_check certified a hollow index as clean and a real coverage deficit
--- went unnoticed for weeks on a production node.
+-- tree's LEAVES, stamping each leaf's partseq into the key it probes.  An EMPTY
+-- spanning index is structurally valid, so this is the only check that can
+-- observe a hollow one.
 --
 -- These cases assert the fingerprint pass agrees with a healthy index. That is
 -- the load-bearing direction: if the partseq stamp or the per-leaf attnum remap
@@ -184,7 +182,7 @@ CREATE TABLE amspan_2025 PARTITION OF amspan FOR VALUES FROM ('2025-01-01') TO (
 INSERT INTO amspan SELECT g, '2024-06-01'::timestamptz FROM generate_series(1, 200) g;
 INSERT INTO amspan SELECT 1000 + g, '2025-06-01'::timestamptz FROM generate_series(1, 200) g;
 SELECT bt_index_check('amspan_pkey', heapallindexed => false);       -- structural
-SELECT bt_index_check('amspan_pkey', heapallindexed => true);        -- now supported
+SELECT bt_index_check('amspan_pkey', heapallindexed => true);        -- fingerprint
 SELECT bt_index_parent_check('amspan_pkey', heapallindexed => true); -- and here
 DROP TABLE amspan;
 
@@ -209,11 +207,10 @@ SELECT bt_index_parent_check('amspani_g', heapallindexed => true);
 DROP TABLE amspani_a, amspani_b, amspani CASCADE;
 
 -- A leaf with no pg_index_partition row holds rows the index cannot cover, so
--- cross-partition uniqueness is not enforced for them.  Whether to report that
--- was decided on reltuples -- a planner estimate, 0 for a leaf analysed while
--- empty however many rows it holds now, and -1 before the first ANALYZE.  The
--- report was therefore skipped in exactly the case it exists for.  Decide it on
--- the leaf's storage instead.
+-- cross-partition uniqueness is not enforced for them.  The check reports such
+-- a leaf if it has any storage blocks.  reltuples cannot decide it: it is a
+-- planner estimate, 0 for a leaf analysed while empty however many rows it
+-- holds now, and -1 before the first ANALYZE.
 CREATE TABLE amspanz (id int NOT NULL, v int);
 CREATE TABLE amspanz_a () INHERITS (amspanz);
 CREATE UNIQUE INDEX amspanz_g ON amspanz (id) GLOBAL;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fork<->fork master-master logical replication drill for ProgreSQL spanning indexes.
 # Proves (or bounds) bidirectional apply keeping the GLOBAL/spanning index correct.
-# Key fix vs v1: leaf-level publication (publish_via_partition_root=false) + leaves
+# It uses leaf-level publication (publish_via_partition_root=false) + leaves
 # REPLICA IDENTITY FULL — because the spanning index (PK, contains the partseq system
 # column) can NEVER serve as a logical-rep replica identity. Leaves have no local index,
 # so the PK-fallback is empty and FULL is honored.

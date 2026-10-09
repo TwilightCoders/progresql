@@ -19,7 +19,7 @@ index. Therefore:
   copy is a complete backup, and rebuilding a ProgreSQL master is just "load the
   data and let the index get maintained."
 
-This is validated by the `subscription/031_spanning` TAP test and by an
+This is validated by the `subscription/036_spanning` TAP test and by an
 end-to-end master→replica→rebuild drill (results at the bottom).
 
 ## Architecture
@@ -105,7 +105,7 @@ CREATE PUBLICATION pub FOR TABLE msg_2026_01, fct_2026_01 /* , ... every leaf */
 ```
 
 The subscriber maintains its spanning index on initial COPY sync, streamed
-INSERT, and replicated UPDATE — covered by the `subscription/032_spanning_inherit`
+INSERT, and replicated UPDATE — covered by the `subscription/037_spanning_inherit`
 TAP test. This is also the per-leaf shape a fork↔fork multi-master mesh uses
 (each node publishes its leaves with `origin = none` for loop avoidance).
 
@@ -180,4 +180,4 @@ verify: row count matches ✔  cross-partition dup REJECTED ✔  0 in-data dups 
 ```
 
 The reusable drill script lives with the soak harness conventions; the logical-rep
-path is also covered deterministically by `src/test/subscription/t/031_spanning.pl`.
+path is also covered deterministically by `src/test/subscription/t/036_spanning.pl`.

@@ -1,4 +1,4 @@
--- E2: dump/restore durability of spanning indexes.
+-- Dump/restore durability of spanning indexes.
 --
 -- pg_get_indexdef / pg_get_constraintdef (and pg_dump, which builds PK/UNIQUE
 -- constraint DDL itself) must clip the trailing discriminator key column and
@@ -14,7 +14,7 @@ CREATE TABLE dd2 PARTITION OF dd FOR VALUES FROM ('2025-01-01') TO ('2026-01-01'
 -- a standalone spanning UNIQUE index too (covers pg_get_indexdef directly)
 CREATE UNIQUE INDEX dd_tag_uq ON dd (tag) GLOBAL;
 
--- Definitions must show only user columns + GLOBAL, never "tableoid".
+-- Definitions must show only user columns + GLOBAL, never the discriminator.
 SELECT pg_get_indexdef('dd_pkey'::regclass);
 SELECT pg_get_indexdef('dd_tag_uq'::regclass);
 SELECT pg_get_constraintdef(oid)
@@ -37,9 +37,9 @@ SELECT indnuniqatts FROM pg_index WHERE indexrelid = 'dd_tag_uq'::regclass;
 INSERT INTO dd VALUES (1, '2024-06-01', 'x');
 INSERT INTO dd VALUES (2, '2025-06-01', 'x');   -- ERROR: duplicate key (tag)=(x)
 
--- E6: the trailing discriminator key column is an honest int4 "partseq"
--- (not the oid tableoid system column it physically carries), so its type,
--- opclass, and the cleanup scankey all agree.
+-- The trailing discriminator key column is an int4 "partseq" (it occupies the
+-- tableoid system-attribute slot but stores an int32), so its type, opclass,
+-- and the cleanup scankey all agree.
 SELECT a.attname, t.typname
   FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
   WHERE a.attrelid = 'dd_pkey'::regclass AND a.attnum > 0

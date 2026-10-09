@@ -5,9 +5,7 @@
 -- side FK trigger to point at, so a FOREIGN KEY that targets a spanning root is
 -- enforced by CLONING the constraint once per storage-bearing leaf, plus the
 -- base constraint on the root itself.  This file pins the three properties that
--- make that sound -- and that an earlier investigation briefly mis-read as a
--- defect ("the same base FKs produced different clone counts") when the real
--- cause was two DIFFERENT schemas being compared, not non-determinism:
+-- make that sound:
 --
 --   1. FANOUT is exactly base + one clone per current leaf.
 --   2. The clone set is ORDER-INDEPENDENT: applying the FK BEFORE any leaf
@@ -103,12 +101,12 @@ DROP SCHEMA fky CASCADE;
 -- NO INHERIT removes the clones that INHERIT added
 --
 -- A child joining a spanning tree acquires the referenced-side clone of every FK
--- targeting a spanning ancestor.  Nothing used to remove them when it left, so
--- NO INHERIT left the departing child still referenced: DROP TABLE then reported
--- the clone's PARENT constraint as dependent (a clone is an internal dependency
--- of its parent, so the walker names the owner), and CASCADE dropped that parent
--- along with every sibling clone -- stripping referential integrity from tables
--- unrelated to the one being dropped.  Every new child was a one-way door.
+-- targeting a spanning ancestor, and NO INHERIT must remove them again.  A
+-- departing child left still referenced could not be dropped: DROP TABLE would
+-- report the clone's PARENT constraint as dependent (a clone is an internal
+-- dependency of its parent, so the walker names the owner), and CASCADE would
+-- drop that parent along with every sibling clone -- stripping referential
+-- integrity from tables unrelated to the one being dropped.
 CREATE SCHEMA fkni;
 SET search_path = fkni;
 
