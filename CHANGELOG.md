@@ -4,7 +4,7 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
-## Unreleased
+## 2026-10-22 (v18.3-0.2.11)
 
 ### Fixed
 - **`VACUUM` of an inheritance root that holds rows of its own could delete
