@@ -132,8 +132,15 @@ production cluster forward through a failed swap when a snapshot is one command 
 
 ProgreSQL releases carry the catalog version `202606031` from 0.1.0 through 0.2.11 — the
 spanning catalogs (`pg_index_partition`, `pg_spanning_drainq`, `pg_spanning_seq`) and the
-`pg_index.indnuniqatts` column all landed before 0.1.0. Releases since have been
-bug fixes in C, so the on-disk format has not moved. The two exceptions to watch are the
-missing-builtins case in §1 and a locally built image, whose provenance is unknown — a
-build from an uncommitted working tree can differ from any released version while still
-reporting a matching catalog version. For a locally built image, run check 5.
+`pg_index.indnuniqatts` column all landed before 0.1.0. The one catalog change since is the
+three built-in functions 0.2.0 added to `pg_proc` without a bump (§1), so the catalog version
+cannot tell 0.1.0 from 0.2.x. Other releases have been bug fixes in C.
+
+Because of that missed bump, nothing stops an **older** binary from opening data written by a
+newer release, and that direction is never safe: 0.1.0 starts on a 0.2.x directory but has no
+code behind its `pg_proc` rows, and any release brings back the index bugs fixed after it. Check
+`SELECT progresql_version()` on the running server, and never start a binary older than that.
+
+The other exception is a locally built image, whose provenance is unknown — a build from an
+uncommitted working tree can differ from any released version while still reporting a
+matching catalog version. For a locally built image, run check 5.
