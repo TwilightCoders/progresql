@@ -4,6 +4,22 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
+## Unreleased
+
+### Changed
+- **Release builds name the fork release in `version()`:** `PostgreSQL 18.3
+  (ProgreSQL 0.2.11) on ...`.  The Homebrew formula and the Docker image now
+  configure with `--with-extra-version`, so a tool can read the release from the
+  version string and refuse a build older than the data it would open.
+- **`src/tools/progresql/release_gate.sh`** runs the seven suites and fails a
+  release whose catalog files changed since the last tag without a
+  `CATALOG_VERSION_NO` bump.
+
+### Documentation
+- The catalog version cannot tell 0.1.0 from 0.2.x data: 0.2.0 added functions
+  without a bump.  Never start an older binary on newer data; check
+  `SELECT progresql_version()`.
+
 ## 2026-10-22 (v18.3-0.2.11)
 
 ### Fixed
