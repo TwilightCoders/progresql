@@ -211,7 +211,7 @@ checking that no catalog file has changed since the last release tag without a
 export PERL5LIB=$HOME/perl5/lib/perl5          # the TAP suites need it
 
 make -C src/test/regress check \
-     EXTRA_INSTALL="contrib/pageinspect contrib/amcheck contrib/pgstattuple"   # 247, the progresql* suites
+     EXTRA_INSTALL="contrib/pageinspect contrib/amcheck contrib/pgstattuple"   # 248, the progresql* suites
 make -C src/test/isolation check                           # 124, the spanning-* specs
 make -C contrib/amcheck check                              # 4 + 298 TAP
 make -C src/test/subscription check \
