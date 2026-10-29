@@ -203,13 +203,15 @@ a `build.sh` wrapper at the repo root.)
 
 Run the feature's regression suites. All seven, with the counts a green run
 reports — each covers paths the others do not reach, so a partial run is not a
-green gate:
+green gate. `src/tools/progresql/release_gate.sh` runs them in order, after
+checking that no catalog file has changed since the last release tag without a
+`CATALOG_VERSION_NO` bump:
 
 ```sh
 export PERL5LIB=$HOME/perl5/lib/perl5          # the TAP suites need it
 
 make -C src/test/regress check \
-     EXTRA_INSTALL="contrib/pageinspect contrib/amcheck"   # 247, the progresql* suites
+     EXTRA_INSTALL="contrib/pageinspect contrib/amcheck contrib/pgstattuple"   # 247, the progresql* suites
 make -C src/test/isolation check                           # 124, the spanning-* specs
 make -C contrib/amcheck check                              # 4 + 298 TAP
 make -C src/test/subscription check \
