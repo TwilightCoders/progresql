@@ -1073,6 +1073,15 @@ btbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 	Relation	rel = info->index;
 	BTCycleId	cycleid;
 
+	/*
+	 * ProgreSQL: heap TIDs are leaf-local, so a delete by TID alone would also
+	 * remove sibling leaves' entries.  Spanning indexes go through
+	 * bt_spanning_drain.
+	 */
+	if (RelationIsSpanning(rel))
+		elog(ERROR, "spanning index \"%s\" cannot be bulk-deleted by heap TID",
+			 RelationGetRelationName(rel));
+
 	/* allocate stats if first time through, else re-use existing struct */
 	if (stats == NULL)
 		stats = (IndexBulkDeleteResult *) palloc0(sizeof(IndexBulkDeleteResult));

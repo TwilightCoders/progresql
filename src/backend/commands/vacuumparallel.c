@@ -27,6 +27,7 @@
 #include "postgres.h"
 
 #include "access/amapi.h"
+#include "access/spanning.h"
 #include "access/table.h"
 #include "access/xact.h"
 #include "commands/progress.h"
@@ -64,6 +65,12 @@ typedef struct PVShared
 	Oid			relid;
 	int			elevel;
 	int64		queryid;
+
+	/*
+	 * ProgreSQL: the length of the leader's index array, which workers must
+	 * reproduce, since the shared index stats are matched to it by position.
+	 */
+	int			nindexes;
 
 	/*
 	 * Fields for both index vacuum and cleanup.
@@ -369,6 +376,7 @@ parallel_vacuum_init(Relation rel, Relation *indrels, int nindexes,
 	shared = (PVShared *) shm_toc_allocate(pcxt->toc, est_shared_len);
 	MemSet(shared, 0, est_shared_len);
 	shared->relid = RelationGetRelid(rel);
+	shared->nindexes = nindexes;
 	shared->elevel = elevel;
 	shared->queryid = pgstat_get_my_query_id();
 	shared->maintenance_work_mem_worker =
@@ -1030,6 +1038,15 @@ parallel_vacuum_main(dsm_segment *seg, shm_toc *toc)
 	 * matched to the leader's one.
 	 */
 	vac_open_indexes(rel, RowExclusiveLock, &nindexes, &indrels);
+
+	/*
+	 * ProgreSQL: leave out the spanning indexes, as the leader did, so that
+	 * indrels lines up with the leader's array and with the shared stats.
+	 */
+	(void) progresql_vacuum_omit_spanning_indexes(rel, indrels, &nindexes);
+	if (nindexes != shared->nindexes)
+		elog(ERROR, "parallel vacuum worker opened %d indexes of \"%s\", leader %d",
+			 nindexes, RelationGetRelationName(rel), shared->nindexes);
 	Assert(nindexes > 0);
 
 	/*

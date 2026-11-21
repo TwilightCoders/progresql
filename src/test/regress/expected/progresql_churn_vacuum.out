@@ -59,3 +59,70 @@ ERROR:  duplicate key value violates unique constraint "cv_pkey"
 DETAIL:  Key (id)=(1) already exists.
 DROP TABLE cv;
 DROP EXTENSION pageinspect;
+-- ---------------------------------------- parallel VACUUM of a GLOBAL index's owner
+-- An inheritance root that holds rows owns its GLOBAL index.  The leader leaves
+-- that index out of its array; each parallel worker opens the table's indexes
+-- itself and must leave it out too, or the shared per-index slots line up with
+-- the wrong indexes: a worker then vacuums a local index the leader is also
+-- vacuuming, reads past the slot array, or deletes the GLOBAL index's entries
+-- by heap TID alone.  The GLOBAL index sorts between the local ones here.
+SET max_parallel_maintenance_workers = 4;
+SET min_parallel_index_scan_size = 0;
+CREATE TABLE pv_base (id int, a int, b int, c int, d int);
+CREATE TABLE pv () INHERITS (pv_base) WITH (autovacuum_enabled = false);
+CREATE TABLE pv_kid () INHERITS (pv) WITH (autovacuum_enabled = false);
+CREATE INDEX pv_a ON pv (a);
+CREATE INDEX pv_b ON pv (b);
+CREATE UNIQUE INDEX pv_g ON pv (id) GLOBAL;
+CREATE INDEX pv_c ON pv (c);
+CREATE INDEX pv_d ON pv (d);
+INSERT INTO pv SELECT g, g, g, g, g FROM generate_series(1, 30000) g;
+INSERT INTO pv_kid SELECT g, g, g, g, g FROM generate_series(30001, 60000) g;
+-- different dead slots in the two tables, so a TID-only delete hits live kid rows
+DELETE FROM ONLY pv WHERE id % 3 = 0;
+DELETE FROM pv_kid WHERE id % 3 = 2;
+VACUUM (PARALLEL 4) ONLY pv;
+-- refill the reaped slots with keys no old entry carries
+INSERT INTO pv SELECT g, -g, -g, -g, -g FROM generate_series(100001, 110000) g;
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SELECT count(*) AS via_a FROM ONLY pv WHERE a > 0;
+ via_a 
+-------
+ 20000
+(1 row)
+
+SELECT count(*) AS via_b FROM ONLY pv WHERE b > 0;
+ via_b 
+-------
+ 20000
+(1 row)
+
+SELECT count(*) AS via_c FROM ONLY pv WHERE c > 0;
+ via_c 
+-------
+ 20000
+(1 row)
+
+SELECT count(*) AS via_d FROM ONLY pv WHERE d > 0;
+ via_d 
+-------
+ 20000
+(1 row)
+
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+INSERT INTO pv_kid VALUES (1, 0, 0, 0, 0);   -- ERROR: duplicate of a live pv row
+ERROR:  duplicate key value violates unique constraint "pv_g"
+DETAIL:  Key (id)=(1) already exists.
+-- kid row 30003 sits at the heap TID of pv's dead row 3: its GLOBAL entry
+-- must have survived
+INSERT INTO pv VALUES (30003, 0, 0, 0, 0);   -- ERROR: duplicate of a live kid row
+ERROR:  duplicate key value violates unique constraint "pv_g"
+DETAIL:  Key (id)=(30003) already exists.
+RESET max_parallel_maintenance_workers;
+RESET min_parallel_index_scan_size;
+DROP TABLE pv_base CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table pv
+drop cascades to table pv_kid
