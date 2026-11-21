@@ -233,5 +233,50 @@ INSERT INTO vc VALUES (50);                                   -- ERROR: in vr
 SELECT count(*) FROM vr;                                      -- 200
 DROP TABLE vr CASCADE;
 
+-- Section 16: a table that is an inheritance child AND carries a GLOBAL index
+-- of its own.  Rewriting it (VACUUM FULL, CLUSTER, a rewriting ALTER) re-maps
+-- it in its ancestors' indexes, and must leave it mapped in its own; leaving a
+-- parent (NO INHERIT) must likewise keep its own index's mapping, and must not
+-- touch a second parent's under multiple inheritance.
+CREATE TABLE ob_base (id int);
+CREATE TABLE ob (id int, v text) INHERITS (ob_base);
+CREATE TABLE ob_kid () INHERITS (ob);
+CREATE UNIQUE INDEX ob_g ON ob (id) GLOBAL;
+CREATE UNIQUE INDEX ob_base_g ON ob_base (id) GLOBAL;
+INSERT INTO ob SELECT g, 'x' FROM generate_series(1, 100) g;
+INSERT INTO ob_kid SELECT g, 'k' FROM generate_series(101, 150) g;
+VACUUM FULL ob;
+SELECT indexrelid::regclass, indpartrelid::regclass
+  FROM pg_index_partition JOIN pg_index ON indexrelid = indpartidxid
+ WHERE indpartidxid IN ('ob_g'::regclass, 'ob_base_g'::regclass)
+ ORDER BY 1, 2;                                                -- 5 rows
+UPDATE ob SET v = 'y' WHERE id = 5;                            -- ok
+INSERT INTO ob_kid VALUES (5, 'dup');                          -- ERROR: in ob
+INSERT INTO ob VALUES (120, 'dup');                            -- ERROR: in ob_kid
+ALTER TABLE ob ALTER COLUMN v TYPE varchar(10);               -- rewrites ob
+UPDATE ob SET v = 'z' WHERE id = 6;                            -- ok
+INSERT INTO ob_kid VALUES (6, 'dup');                          -- ERROR: in ob
+ALTER TABLE ob NO INHERIT ob_base;
+SELECT count(*) FROM pg_index_partition
+ WHERE indpartidxid = 'ob_g'::regclass AND indpartrelid = 'ob'::regclass;  -- 1
+UPDATE ob SET v = 'w' WHERE id = 7;                            -- ok
+INSERT INTO ob_kid VALUES (7, 'dup');                          -- ERROR: in ob
+SELECT count(*) FROM ob;                                       -- 150
+DROP TABLE ob CASCADE;
+DROP TABLE ob_base CASCADE;
+
+CREATE TABLE mi_a (id int);
+CREATE TABLE mi_b (id int);
+CREATE TABLE mi_c () INHERITS (mi_a, mi_b);
+CREATE UNIQUE INDEX mi_a_g ON mi_a (id) GLOBAL;
+CREATE UNIQUE INDEX mi_b_g ON mi_b (id) GLOBAL;
+INSERT INTO mi_c SELECT g FROM generate_series(1, 20) g;
+ALTER TABLE mi_c NO INHERIT mi_a;
+SELECT count(*) FROM pg_index_partition
+ WHERE indpartidxid = 'mi_b_g'::regclass AND indpartrelid = 'mi_c'::regclass;  -- 1
+INSERT INTO mi_b VALUES (5);                                   -- ERROR: in mi_c
+INSERT INTO mi_c VALUES (21);                                  -- ok
+DROP TABLE mi_c, mi_a, mi_b;
+
 DROP TABLE ent CASCADE;
 DROP TABLE mld;

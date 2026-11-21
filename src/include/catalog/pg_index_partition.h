@@ -65,7 +65,6 @@ extern int32 SpanningLookupPartseqByRelid(Relation spanningIndex, Oid partitionO
 extern Oid	SpanningResolvePartseqRelid(Relation spanningIndex, int32 partseq);
 extern Oid	SpanningResolvePartseqRelidByOid(Oid spanningIndexOid, int32 partseq);
 extern void RemoveSpanningPartitionMapForIndex(Oid spanningIndexOid);
-extern void RemoveSpanningPartitionMapForPartition(Oid partitionOid);
 extern void RemoveSpanningPartitionMapEntry(Oid spanningIndexOid, Oid partitionOid);
 
 #endif							/* PG_INDEX_PARTITION_H */

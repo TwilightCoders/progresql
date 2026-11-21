@@ -253,20 +253,3 @@ RemoveSpanningPartitionMapForIndex(Oid spanningIndexOid)
 	spanning_delete_partition_rows(IndexPartitionIdxidSeqIndexId, 1, &skey);
 }
 
-/*
- * RemoveSpanningPartitionMapForPartition
- *		Drop every pg_index_partition row that maps any spanning index to this
- *		partition.  Called when a partition is dropped or detached, so a stale
- *		indpartrelid cannot dangle (or, worse, alias a future relation that
- *		reuses the OID).
- */
-void
-RemoveSpanningPartitionMapForPartition(Oid partitionOid)
-{
-	ScanKeyData skey;
-
-	ScanKeyInit(&skey, Anum_pg_index_partition_indpartrelid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(partitionOid));
-	spanning_delete_partition_rows(IndexPartitionIdxidRelidIndexId, 1, &skey);
-}

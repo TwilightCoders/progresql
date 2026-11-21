@@ -498,8 +498,9 @@ spanning_retire_entries(Oid indexOid, int32 partseq)
  * (key, partseq) via the index scan key is exact: no false positives,
  * no false negatives.
  *
- * drop_map: DROP/DETACH/NO INHERIT pass true, deleting the relation's partseq
- * map rows; TRUNCATE passes false, re-mapping it to a fresh partseq (below).
+ * drop_map: DROP/DETACH/NO INHERIT and a rewrite pass true, deleting the
+ * relation's map row in each index cleaned here and no other; TRUNCATE passes
+ * false, re-mapping it to a fresh partseq (below).
  *
  * parentRel: the parent being left (DETACH, NO INHERIT), whose ancestry is
  * walked instead of partRel's -- a concurrent DETACH has already marked that
@@ -545,7 +546,7 @@ progresql_clean_spanning_indexes_for_partition(Relation partRel,
 
 			/*
 			 * Resolve this partition's index-local partseq while its map row
-			 * still exists (drop_map removes it only after this loop).  If the
+			 * still exists (drop_map removes it at the end of this pass).  If the
 			 * partition was never mapped to this index there is nothing to
 			 * clean.
 			 */
@@ -596,6 +597,16 @@ progresql_clean_spanning_indexes_for_partition(Relation partRel,
 				CommandCounterIncrement();	/* make the delete visible below */
 				(void) SpanningGetOrAllocPartseq(idxRel, partOid);
 			}
+			else
+			{
+				/*
+				 * Drop only this index's map row.  The relation may also be
+				 * mapped in indexes that are not being left: its own GLOBAL
+				 * indexes (a rewrite or NO INHERIT must keep them), and, under
+				 * multiple inheritance, those of a parent it stays under.
+				 */
+				RemoveSpanningPartitionMapEntry(indexOid, partOid);
+			}
 
 			index_close(idxRel, RowExclusiveLock);
 		}
@@ -605,13 +616,6 @@ progresql_clean_spanning_indexes_for_partition(Relation partRel,
 	}
 
 	list_free(ancestors);
-
-	/*
-	 * Drop the partseq map rows last, so the lookups above still see them.
-	 * TRUNCATE has already re-mapped the relation inside the loop.
-	 */
-	if (drop_map)
-		RemoveSpanningPartitionMapForPartition(partOid);
 }
 
 /*
