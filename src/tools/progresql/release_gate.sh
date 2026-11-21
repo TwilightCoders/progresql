@@ -32,12 +32,26 @@ catversion_at()
 	sed -n 's/^#define CATALOG_VERSION_NO[[:space:]]*\([0-9]*\).*/\1/p'
 }
 
+# The catalog files whose changes reach a data directory: anything but comments,
+# blank lines and function prototypes, which initdb never sees.
+catalog_changes()
+{
+	local base=$1 f
+
+	for f in $(git diff --name-only "$base" -- "${CATALOG_PATHS[@]}" | grep -vx "$CATVERSION" | grep -v '_d\.h$'); do
+		if git diff -U0 "$base" -- "$f" | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' |
+			grep -vE '^[-+][[:space:]]*($|/\*|\*|//|extern[[:space:]])' | grep -q .; then
+			echo "$f"
+		fi
+	done
+}
+
 check_catalog()
 {
 	local base=${BASE:-$(git describe --tags --abbrev=0 --match 'v18.*' HEAD)}
 	local changed was now
 
-	changed=$(git diff --name-only "$base" -- "${CATALOG_PATHS[@]}" | grep -vx "$CATVERSION" || true)
+	changed=$(catalog_changes "$base")
 	if [ -z "$changed" ]; then
 		echo "catalog: unchanged since $base"
 		return 0
