@@ -123,7 +123,7 @@ DROP TABLE pg_ml2_sub;
 SELECT progresql_version();
  progresql_version 
 -------------------
- 0.2.11
+ 0.2.12
 (1 row)
 
 -- pg_index_is_global() recovers GLOBAL from an existing index (the supported

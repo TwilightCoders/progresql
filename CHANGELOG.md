@@ -4,16 +4,35 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
-## Unreleased
+## 2026-11-20 (v18.3-0.2.12)
+
+### Fixed
+- **`VACUUM FULL`, `CLUSTER` or a rewriting `ALTER TABLE` on an inheritance
+  child that carries its own `GLOBAL` index unmapped it from that index.**
+  Inserts then failed with `spanning index ... has no partseq for relation`.
+  `ALTER TABLE ... NO INHERIT` lost the same mapping, so a duplicate was
+  accepted, and under multiple inheritance it dropped the table from the other
+  parent's index.  A table now leaves only the indexes it is leaving.
+  Repair data written by 0.2.11 with `REINDEX INDEX` on each affected index.
+- **Parallel `VACUUM` of a table that owns a `GLOBAL` index matched the wrong
+  indexes to its workers** (0.2.11).  It failed with `unexpected parallel
+  vacuum index status` or `multiple active vacuums for index`, and when it
+  completed it could leave a local index pointing at reused heap slots and
+  delete other tables' entries from the `GLOBAL` index.  Workers now see the
+  same indexes as the leader and error if they ever differ, and a `GLOBAL`
+  index refuses a bulk delete by heap TID.  Autovacuum, which never runs in
+  parallel, was not affected.  Repair data written by 0.2.11 with
+  `REINDEX TABLE` on each table that owns a `GLOBAL` index and was vacuumed
+  manually with parallel workers.
 
 ### Changed
 - **Release builds name the fork release in `version()`:** `PostgreSQL 18.3
-  (ProgreSQL 0.2.11) on ...`.  The Homebrew formula and the Docker image now
+  (ProgreSQL 0.2.12) on ...`.  The Homebrew formula and the Docker image now
   configure with `--with-extra-version`, so a tool can read the release from the
   version string and refuse a build older than the data it would open.
 - **`src/tools/progresql/release_gate.sh`** runs the seven suites and fails a
   release whose catalog files changed since the last tag without a
-  `CATALOG_VERSION_NO` bump.
+  `CATALOG_VERSION_NO` bump, ignoring comment- and prototype-only edits.
 
 ### Documentation
 - The catalog version cannot tell 0.1.0 from 0.2.x data: 0.2.0 added functions

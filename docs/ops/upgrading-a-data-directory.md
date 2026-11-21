@@ -90,7 +90,7 @@ Check 2 above is the test. If rows are missing, pick one:
    recovers under the new binary — avoid it; you want recovery under the build that
    wrote the WAL.
 4. **Swap the binaries only.** New image tag or new keg; same `PGDATA`, same port, same
-   owning uid. Pin an exact version (`18.3-0.2.11`), not a moving tag, so a rollback is
+   owning uid. Pin an exact version (`18.3-0.2.12`), not a moving tag, so a rollback is
    a known target.
 5. **Start and verify, in this order:**
 
@@ -130,7 +130,7 @@ production cluster forward through a failed swap when a snapshot is one command 
 
 ## 4. Why a straight binary swap usually works here
 
-ProgreSQL releases carry the catalog version `202606031` from 0.1.0 through 0.2.11 — the
+ProgreSQL releases carry the catalog version `202606031` from 0.1.0 through 0.2.12 — the
 spanning catalogs (`pg_index_partition`, `pg_spanning_drainq`, `pg_spanning_seq`) and the
 `pg_index.indnuniqatts` column all landed before 0.1.0. The one catalog change since is the
 three built-in functions 0.2.0 added to `pg_proc` without a bump (§1), so the catalog version
