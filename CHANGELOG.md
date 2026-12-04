@@ -4,7 +4,7 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
-## Unreleased
+## 2026-12-04 (v18.3-0.2.13)
 
 ### Fixed
 - **A savepoint rollback after a `GLOBAL` leaf was dropped, detached or

@@ -37,7 +37,7 @@
  * CHANGELOG/tag/formula/image), and the progresql_global regress test pins it so
  * a change is always visible in the diff.
  */
-#define PROGRESQL_VERSION_STR "0.2.12"
+#define PROGRESQL_VERSION_STR "0.2.13"
 
 extern void ExecInsertSpanningIndexTuples(TupleTableSlot *slot,
 										  ItemPointer tupleid,
