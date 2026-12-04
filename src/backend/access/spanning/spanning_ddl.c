@@ -323,7 +323,8 @@ typedef struct SpanningPendingRetire
 {
 	Oid			indexOid;
 	int32		partseq;
-	int			nestLevel;		/* subxact nest level at enqueue time */
+	SubTransactionId subid;		/* owning subtransaction; moves to the
+								 * parent when the subtransaction commits */
 } SpanningPendingRetire;
 
 /* pending list lives in TopTransactionContext; reset at end of every xact */
@@ -366,29 +367,48 @@ spanning_retire_xact_cb(XactEvent event, void *arg)
 }
 
 /*
- * Sub-XACT callback: a rolled-back subtransaction must drop the entries it
- * queued, otherwise a savepoint rollback of a DETACH would still retire the
- * partition's entries at top-level commit.
+ * Sub-XACT callback: a rolled-back subtransaction drops the entries it queued,
+ * otherwise a savepoint rollback of a DETACH would still retire the partition's
+ * entries at top-level commit; a released one hands its entries to its parent,
+ * so a later rollback of a sibling savepoint leaves them queued.
+ *
+ * The list is edited in place.  It must not be rebuilt here: during
+ * AbortSubTransaction CurrentMemoryContext is TransactionAbortContext, which is
+ * reset when the subtransaction is cleaned up, and a list allocated in it is
+ * freed under the next walk (a SIGBUS at the next savepoint rollback or at
+ * ROLLBACK).
  */
 static void
 spanning_retire_subxact_cb(SubXactEvent event, SubTransactionId mySubid,
 						   SubTransactionId parentSubid, void *arg)
 {
-	if (event == SUBXACT_EVENT_ABORT_SUB && spanning_pending_retire != NIL)
+	ListCell   *lc;
+
+	switch (event)
 	{
-		int			abortLevel = GetCurrentTransactionNestLevel();
-		List	   *kept = NIL;
-		ListCell   *lc;
+		case SUBXACT_EVENT_ABORT_SUB:
+			foreach(lc, spanning_pending_retire)
+			{
+				SpanningPendingRetire *p = (SpanningPendingRetire *) lfirst(lc);
 
-		foreach(lc, spanning_pending_retire)
-		{
-			SpanningPendingRetire *p = (SpanningPendingRetire *) lfirst(lc);
+				if (p->subid == mySubid)
+					spanning_pending_retire =
+						foreach_delete_current(spanning_pending_retire, lc);
+			}
+			break;
 
-			/* keep only entries queued at a shallower (surviving) level */
-			if (p->nestLevel < abortLevel)
-				kept = lappend(kept, p);
-		}
-		spanning_pending_retire = kept;
+		case SUBXACT_EVENT_COMMIT_SUB:
+			foreach(lc, spanning_pending_retire)
+			{
+				SpanningPendingRetire *p = (SpanningPendingRetire *) lfirst(lc);
+
+				if (p->subid == mySubid)
+					p->subid = parentSubid;
+			}
+			break;
+
+		default:
+			break;
 	}
 }
 
@@ -412,7 +432,7 @@ spanning_queue_retire(Oid indexOid, int32 partseq)
 	p = (SpanningPendingRetire *) palloc(sizeof(SpanningPendingRetire));
 	p->indexOid = indexOid;
 	p->partseq = partseq;
-	p->nestLevel = GetCurrentTransactionNestLevel();
+	p->subid = GetCurrentSubTransactionId();
 	spanning_pending_retire = lappend(spanning_pending_retire, p);
 	MemoryContextSwitchTo(old);
 }

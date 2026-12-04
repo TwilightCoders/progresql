@@ -131,6 +131,9 @@ test: progresql_drain
 # progresql_churn_vacuum runs serially: it VACUUMs and inspects index pages, so it
 # must not overlap other vacuum tests (same reason as progresql_drain).
 test: progresql_churn_vacuum
+# progresql_retire_subxact runs serially: it creates pageinspect, like
+# progresql_churn_vacuum.
+test: progresql_retire_subxact
 # progresql_fk runs serially: it uses common table names (p, cc, ...) and ATTACHes
 # partitions, so keep it off the shared parallel group to avoid name collisions.
 test: progresql_fk

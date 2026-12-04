@@ -4,6 +4,17 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
+## Unreleased
+
+### Fixed
+- **A savepoint rollback after a `GLOBAL` leaf was dropped, detached or
+  truncated in the same transaction could crash the backend** (SIGBUS or
+  SIGSEGV in `spanning_retire_subxact_cb`), and the postmaster then restarted
+  every connection.  The second rolled-back savepoint, or the final `ROLLBACK`,
+  read a list freed by the first.  A `GLOBAL` leaf dropped inside a released
+  savepoint is now also retired at commit when a later savepoint rolls back;
+  before, its entries stayed live until `VACUUM` reclaimed them.
+
 ## 2026-11-20 (v18.3-0.2.12)
 
 ### Fixed
