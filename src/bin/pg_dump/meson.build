@@ -103,6 +103,7 @@ tests += {
       't/004_pg_dump_parallel.pl',
       't/005_pg_dump_filterfile.pl',
       't/006_spanning_roundtrip.pl',
+      't/007_spanning_parallel_restore.pl',
       't/010_dump_connstr.pl',
     ],
   },

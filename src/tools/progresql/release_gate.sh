@@ -76,7 +76,7 @@ run_suites()
 	make -C contrib/amcheck check
 	make -C src/test/subscription check PROVE_TESTS='t/03[678]_spanning*.pl'
 	make -C src/test/recovery check PROVE_TESTS='t/0[45][90]_spanning*.pl'
-	make -C src/bin/pg_dump check PROVE_TESTS='t/006_*.pl'
+	make -C src/bin/pg_dump check PROVE_TESTS='t/00[67]_*.pl'
 	make -C src/bin/pg_upgrade check PROVE_TESTS='t/007_*.pl'
 }
 

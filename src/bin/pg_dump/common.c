@@ -84,6 +84,8 @@ static catalogid_hash *catalogIdHash = NULL;
 static void flagInhTables(Archive *fout, TableInfo *tblinfo, int numTables,
 						  InhInfo *inhinfo, int numInherits);
 static void flagInhIndexes(Archive *fout, TableInfo *tblinfo, int numTables);
+static void flagSpanningIndexes(TableInfo *tblinfo, int numTables);
+static bool tableDescendsFrom(const TableInfo *tbinfo, const TableInfo *ancestor);
 static void flagInhAttrs(Archive *fout, DumpOptions *dopt, TableInfo *tblinfo,
 						 int numTables);
 static int	strInArray(const char *pattern, char **arr, int arr_size);
@@ -216,6 +218,9 @@ getSchemaData(Archive *fout, int *numTablesPtr)
 
 	pg_log_info("flagging indexes in partitioned tables");
 	flagInhIndexes(fout, tblinfo, numTables);
+
+	pg_log_info("flagging tables covered by spanning indexes");
+	flagSpanningIndexes(tblinfo, numTables);
 
 	pg_log_info("reading extended statistics");
 	getExtendedStatistics(fout);
@@ -446,6 +451,66 @@ flagInhIndexes(Archive *fout, TableInfo tblinfo[], int numTables)
 			simple_ptr_list_append(&parentidx->partattaches, &attachinfo->dobj);
 		}
 	}
+}
+
+/*
+ * flagSpanningIndexes -
+ *	 Make each spanning (GLOBAL) index depend on every table it covers.
+ *
+ * A spanning index on an inheritance or partition root holds the rows of all
+ * the root's descendants, so building it reads every one of them.  A parallel
+ * pg_restore makes an index wait only for the TABLE DATA of the tables it
+ * depends on (repoint_table_dependencies turns a post-data entry's table
+ * dependencies into dependencies on their data), and an index depends only on
+ * its own table.  So the build could start while a descendant's rows were
+ * still loading: the build's lock and the load's then deadlock, or the index
+ * is built without those rows.  Depending on each descendant as well makes the
+ * index, its constraint, and any foreign key referencing it wait for all of
+ * their data.
+ */
+static void
+flagSpanningIndexes(TableInfo *tblinfo, int numTables)
+{
+	for (int i = 0; i < numTables; i++)
+	{
+		TableInfo  *tbinfo = &tblinfo[i];
+
+		for (int j = 0; j < tbinfo->numIndexes; j++)
+		{
+			IndxInfo   *indxinfo = &tbinfo->indexes[j];
+			DumpableObject *constr = NULL;
+
+			if (indxinfo->indnuniqattrs <= 0)
+				continue;
+			if (indxinfo->indexconstraint != 0)
+				constr = findObjectByDumpId(indxinfo->indexconstraint);
+
+			for (int k = 0; k < numTables; k++)
+			{
+				if (!tableDescendsFrom(&tblinfo[k], tbinfo))
+					continue;
+				addObjectDependency(&indxinfo->dobj, tblinfo[k].dobj.dumpId);
+				if (constr)
+					addObjectDependency(constr, tblinfo[k].dobj.dumpId);
+			}
+		}
+	}
+}
+
+/*
+ * tableDescendsFrom -
+ *	 Is ancestor a parent of tbinfo, at any depth?  (Requires flagInhTables.)
+ */
+static bool
+tableDescendsFrom(const TableInfo *tbinfo, const TableInfo *ancestor)
+{
+	for (int i = 0; i < tbinfo->numParents; i++)
+	{
+		if (tbinfo->parents[i] == ancestor ||
+			tableDescendsFrom(tbinfo->parents[i], ancestor))
+			return true;
+	}
+	return false;
 }
 
 /* flagInhAttrs -
