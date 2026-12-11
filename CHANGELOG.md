@@ -4,6 +4,21 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
+## 2026-12-10 (v18.3-0.2.15)
+
+### Fixed
+- **`VACUUM` hid a table's `GLOBAL` index from `pg_dump` when it was the
+  table's only kind of index.**  Its first `VACUUM` or autovacuum cleared
+  `pg_class.relhasindex`, and `pg_dump` reads indexes only for tables with it
+  set, so every later dump silently left out the `GLOBAL` key: a restore had no
+  cross-leaf uniqueness, and failed only when a foreign key referenced it.  The
+  planner skipped the table's indexes too.  Typical victim: an inheritance root
+  whose only index is its `GLOBAL` primary key.  `VACUUM` now keeps the flag.
+  To find tables an earlier release already cleared:
+  `SELECT indrelid::regclass, indexrelid::regclass FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid WHERE i.indnuniqatts > 0 AND NOT c.relhasindex;`
+  `REINDEX INDEX` on each listed index sets it again.  Check that dumps taken
+  from such a table list its `GLOBAL` index (`pg_restore -l`).
+
 ## 2026-12-10 (v18.3-0.2.14)
 
 ### Fixed
