@@ -4,6 +4,20 @@ Changes ProgreSQL adds on top of stock PostgreSQL (`REL_18_STABLE`). Vanilla
 PostgreSQL behavior is unchanged unless a table opts in with the `GLOBAL` keyword.
 Newest first.
 
+## 2026-12-10 (v18.3-0.2.14)
+
+### Fixed
+- **A parallel `pg_restore` could build a `GLOBAL` index before its child
+  tables' rows were loaded.**  The index, and any foreign key referencing it,
+  waited only for the root's own data, so with `-j` the build could start while
+  a child or partition was still loading: the restore failed with `deadlock
+  detected`, or with `cannot truncate a table referenced in a foreign key
+  constraint` when a later child load began.  `pg_dump` now makes a `GLOBAL`
+  index wait for the data of every table it covers.  Dumps taken with an
+  earlier `pg_dump` keep the old ordering: restore them with `-j 1`, or one
+  section at a time (`--section=pre-data`, then `data`, then `post-data`), or
+  dump again with 0.2.14's `pg_dump`.
+
 ## 2026-12-04 (v18.3-0.2.13)
 
 ### Fixed
