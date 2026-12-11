@@ -54,6 +54,9 @@ CREATE TABLE events_2025 PARTITION OF events
     FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
 CREATE UNIQUE INDEX events_id_g ON events (id) GLOBAL;
 INSERT INTO events VALUES (1, '2024-06-01'), (2, '2025-06-01');
+
+-- VACUUM must leave root's GLOBAL key visible to pg_dump (relhasindex).
+VACUUM root;
 SQL
 
 my $dump = "$tempdir/spanning.dump";

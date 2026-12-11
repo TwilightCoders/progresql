@@ -272,6 +272,14 @@ typedef struct LVRelState
 	 */
 	bool		has_spanning_index;
 
+	/*
+	 * ProgreSQL: rel has indexes of its own, spanning ones included.  This,
+	 * not nindexes (which omits the spanning indexes), is what relhasindex
+	 * records: clearing it hides a root's GLOBAL index from pg_dump and the
+	 * planner.
+	 */
+	bool		hasindex;
+
 	/* Buffer access strategy and parallel vacuum state */
 	BufferAccessStrategy bstrategy;
 	ParallelVacuumState *pvs;
@@ -691,6 +699,7 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	vac_open_indexes(vacrel->rel, RowExclusiveLock, &vacrel->nindexes,
 					 &vacrel->indrels);
 	vacrel->bstrategy = bstrategy;
+	vacrel->hasindex = vacrel->nindexes > 0;
 	/* ProgreSQL: spanning indexes are vacuumed by spanning_vacuum.c */
 	vacrel->has_spanning_index =
 		progresql_vacuum_omit_spanning_indexes(rel, vacrel->indrels,
@@ -934,7 +943,7 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	 */
 	vac_update_relstats(rel, new_rel_pages, vacrel->new_live_tuples,
 						new_rel_allvisible, new_rel_allfrozen,
-						vacrel->nindexes > 0,
+						vacrel->hasindex,
 						vacrel->NewRelfrozenXid, vacrel->NewRelminMxid,
 						&frozenxid_updated, &minmulti_updated, false);
 
