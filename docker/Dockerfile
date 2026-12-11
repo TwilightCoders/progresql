@@ -2,15 +2,15 @@
 # Multi-stage: build the fork + full contrib from a pinned, checksum-verified
 # release tarball, then ship a slim runtime with a postgres-style entrypoint.
 #
-#   docker build -t ghcr.io/twilightcoders/progresql:18.3-0.2.13 \
-#       --build-arg PROGRESQL_VERSION=18.3-0.2.13 \
+#   docker build -t ghcr.io/twilightcoders/progresql:18.3-0.2.14 \
+#       --build-arg PROGRESQL_VERSION=18.3-0.2.14 \
 #       --build-arg PROGRESQL_SHA256=<sha> docker/
 #
 #   docker run -e POSTGRES_PASSWORD=secret -p 5432:5432 \
 #       ghcr.io/twilightcoders/progresql:18
 
-ARG PROGRESQL_VERSION=18.3-0.2.13
-ARG PROGRESQL_SHA256=f67aa6bd1546ced170c79c6da543e81b355cc7d78df01b805e19de9af6ebbbd7
+ARG PROGRESQL_VERSION=18.3-0.2.14
+ARG PROGRESQL_SHA256=e0404cb65d6a1750a7fce6c24b1bedf8b12d3a3509bd28551e7d424a4d2d6afa
 
 FROM debian:bookworm AS builder
 ARG PROGRESQL_VERSION
@@ -26,7 +26,7 @@ RUN curl -fsSL "https://github.com/TwilightCoders/progresql/archive/refs/tags/v$
 	&& rm src.tgz
 # Lean configure (parity with the Homebrew formula) + the full contrib module set.
 # --with-extra-version names the fork release in version():
-# "PostgreSQL 18.3 (ProgreSQL 0.2.13) on ...".
+# "PostgreSQL 18.3 (ProgreSQL 0.2.14) on ...".
 RUN ./configure --prefix=/usr/local/pgsql --with-openssl --with-readline --without-icu \
 		--with-extra-version=" (ProgreSQL ${PROGRESQL_VERSION#*-})" \
 	&& make -j"$(nproc)" \
